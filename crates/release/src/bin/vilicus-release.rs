@@ -203,20 +203,30 @@ fn read(path: &Path) -> Result<String, String> {
 
 fn keygen(out: &Path) -> Result<(), String> {
     let key = SecretKey::generate()?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Error messages can end up in build logs. Keep private key paths out of them.
+    let mut file = options
         .open(out)
-        .map_err(|e| format!("can't create {}: {e}", out.display()))?;
+        .map_err(|e| format!("can't create --secret-out file: {}", e.kind()))?;
     writeln!(file, "{}", key.to_text())
-        .map_err(|e| format!("can't write {}: {e}", out.display()))?;
+        .map_err(|e| format!("can't write --secret-out file: {}", e.kind()))?;
     println!("{}", key.public());
     Ok(())
 }
 
 fn secret_key(file: Option<&Path>) -> Result<SecretKey, String> {
     match file {
-        Some(path) => SecretKey::parse(&read(path)?),
+        Some(path) => {
+            let text = fs::read_to_string(path)
+                .map_err(|e| format!("can't read --key-file: {}", e.kind()))?;
+            SecretKey::parse(&text)
+        }
         None => {
             let text =
                 env::var(KEY_ENV).map_err(|_| format!("give --key-file or set {KEY_ENV}"))?;
