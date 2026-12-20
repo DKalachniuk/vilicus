@@ -33,11 +33,39 @@ fn s(path: &Path) -> &str {
 }
 
 #[test]
+fn key_file_errors_do_not_disclose_the_path_or_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private-location.key");
+    let (ok, error) = tool(&["public-key", "--key-file", s(&path)]);
+    assert!(!ok && error.contains("--key-file"));
+    assert!(!error.contains("private-location"));
+    fs::write(&path, "sensitive-test-value").unwrap();
+    for args in [
+        ["keygen", "--secret-out", s(&path)],
+        ["public-key", "--key-file", s(&path)],
+    ] {
+        let (ok, error) = tool(&args);
+        assert!(!ok);
+        assert!(!error.contains("private-location"));
+        assert!(!error.contains("sensitive-test-value"));
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), "sensitive-test-value");
+}
+
+#[test]
 fn publishing_signs_a_builds_files_and_verify_checks_them() {
     let dir = tempfile::tempdir().unwrap();
     let secret = dir.path().join("signing.key");
     let (ok, public) = tool(&["keygen", "--secret-out", s(&secret)]);
     assert!(ok, "{public}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&secret).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
     assert!(public.trim().starts_with("ed25519:"), "{public}");
     // Never overwrites a key.
     assert!(!tool(&["keygen", "--secret-out", s(&secret)]).0);

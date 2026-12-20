@@ -556,7 +556,12 @@ struct BrowserAction {
 }
 
 async fn browser_action(body: String) -> StatusCode {
-    let Ok(report) = serde_json::from_str::<BrowserAction>(&body) else {
+    // The phone sends JSON as text/plain, including across gateways. Accept only a
+    // small object, never Serde's positional array form for structs.
+    if body.len() > 512 || !body.trim_start().starts_with('{') {
+        return StatusCode::BAD_REQUEST;
+    }
+    let Ok(Json(report)) = Json::<BrowserAction>::from_bytes(body.as_bytes()) else {
         return StatusCode::BAD_REQUEST;
     };
     if !matches!(
@@ -705,6 +710,9 @@ mod embedded_tests {
             StatusCode::NO_CONTENT
         );
         for invalid in [
+            r#"["copy_selection",25,true]"#,
+            r#"{"action":"review","action":"back","duration_us":25,"ok":true}"#,
+            r#"{"action":"review","duration_us":25,"ok":true} trailing"#,
             r#"{"action":"user supplied text","duration_us":25,"ok":false}"#,
             r#"{"action":"copy_selection","duration_us":86400000001,"ok":true}"#,
             r#"{"action":"copy_selection","duration_us":25,"ok":true,"text":"private"}"#,
@@ -714,6 +722,11 @@ mod embedded_tests {
                 StatusCode::BAD_REQUEST
             );
         }
+        let padded = format!(
+            r#"{}{{"action":"review","duration_us":1,"ok":true}}"#,
+            " ".repeat(512)
+        );
+        assert_eq!(browser_action(padded).await, StatusCode::BAD_REQUEST);
     }
 
     #[test]
