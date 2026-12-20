@@ -1,0 +1,28 @@
+[package]
+name = "vilicus-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vilicus-protocol = { path = "../protocol" }
+vilicus-term = { path = "../term" }
+vilicus-build = { path = "../build" }
+vilicus-release = { path = "../release" }
+vilicus-secure = { path = "../secure" }
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+uuid.workspace = true
+
+dirs = "6"
+tempfile = "3.27.0"
+
+[dev-dependencies]
+vilicus-release = { path = "../release", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
+vilicus-helper = { path = "../helper" }
+vilicus-build = { path = "../build", features = ["test-util"] }
+# The machines.toml format, as the app writes it.
+toml = "1.2.2"

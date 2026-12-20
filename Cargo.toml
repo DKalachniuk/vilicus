@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/protocol", "crates/term", "crates/helper", "crates/client", "crates/app", "crates/build", "crates/secure", "crates/mcp", "crates/web", "crates/release"]
+
+[workspace.package]
+license = "MIT"
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+vt100 = "0.18"
+base64 = "0.22"
+sha2 = "0.10"
+tokio-tungstenite = "0.30"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4.3"
+# Noise with the pure-Rust (RustCrypto) resolver only: no ring, no C.
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-getrandom", "use-curve25519", "use-chacha20poly1305", "use-blake2"] }
+
+# Dependencies (vt100, serde, tungstenite, ...) are hot paths even in development builds.
+[profile.dev.package."*"]
+opt-level = 3

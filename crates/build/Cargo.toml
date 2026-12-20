@@ -1,0 +1,13 @@
+[package]
+name = "vilicus-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[features]
+# `testing::fake_exe`, for the tests of the crates that read build stamps.
+test-util = []
+
+[dependencies]
+sha2.workspace = true

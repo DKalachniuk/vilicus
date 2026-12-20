@@ -1,0 +1,4 @@
+# The publisher keys this build trusts for release manifests (docs/signed-updates.md).
+# One key per line, as `vilicus-release keygen` prints it: ed25519:<base64 of 32 bytes>.
+# Lines starting with # are comments. With no key, a build takes no updates.
+ed25519:KvGQpUmrhpSCKXd4tIzeXIaFkOPPjTkuWuQcy9NrtJI=

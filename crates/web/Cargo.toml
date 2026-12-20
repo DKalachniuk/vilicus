@@ -1,0 +1,27 @@
+[package]
+name = "vilicus-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+rcgen = "0.14"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ring = "0.17"
+base64 = "0.22"
+if-addrs = "0.15.0"
+tempfile = "3"
+tokio.workspace = true
+toml = "1.2"
+vilicus-client = { path = "../client" }
+vilicus-protocol = { path = "../protocol" }
+vilicus-term = { path = "../term" }
+
+vilicus-helper = { path = "../helper" }

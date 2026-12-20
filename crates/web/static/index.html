@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#15151c" />
+    <title>Vilicus · Sessions</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/xterm.css" />
+    <link rel="stylesheet" href="/app.css" />
+    <script defer src="/xterm.js"></script>
+    <script defer src="/gateways.js"></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <span class="mark" aria-hidden="true">V</span><strong>Vilicus</strong
+      ><span class="divider"></span><span>Sessions</span>
+    </header>
+    <main id="pair" hidden>
+      <form id="pairForm">
+        <h1>Pair this device</h1>
+        <p>Scan a gateway’s QR code, or enter the pairing code from any connected gateway in your Vilicus network.</p>
+        <label for="code">Pairing code</label
+        ><input
+          id="code"
+          required
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck="false"
+        />
+        <button class="primary">Connect</button>
+        <p id="pairError" role="status"></p>
+      </form>
+    </main>
+    <main id="workspace">
+      <aside>
+        <div class="section">
+          <h1>Sessions</h1>
+          <span id="count"></span>
+        </div>
+        <label class="group-by"
+          >Group by
+          <select id="groupBy">
+            <option value="project">Project</option>
+            <option value="machine">Machine</option>
+          </select>
+        </label>
+        <p id="listStatus" role="status">Connecting to gateway…</p>
+        <p id="offlineHint" hidden>
+          Trust this gateway’s HTTPS certificate on this device to enable
+          offline launch.
+        </p>
+        <nav id="machines" aria-label="Session groups"></nav>
+        <details id="gateways" hidden>
+          <summary>Web gateways</summary>
+          <ul id="gatewayList"></ul>
+          <small id="phoneId"></small>
+        </details>
+      </aside>
+      <section id="viewer" aria-label="Terminal">
+        <div id="empty">
+          <h2>Select a session</h2>
+          <p>Open a session to see its terminal and send input.</p>
+        </div>
+        <div id="active" hidden>
+          <div id="viewport"><div id="terminal"></div></div>
+          <div id="sessionFooter">
+            <div id="copyBar" hidden>
+              <button type="button" id="doneCopy">Done</button>
+              <span id="copyStatus" role="status">Select terminal text</span>
+              <button type="button" id="copySelection" disabled>
+                Copy selection
+              </button>
+            </div>
+            <form id="composer">
+              <div id="interrupted" role="status" hidden>
+                Connection interrupted. Check the terminal before sending again.
+                <button id="reviewed" type="button">Dismiss</button>
+              </div>
+              <section id="tools" aria-label="Session tools" hidden>
+                <div class="sessionInfo">
+                  <div class="identity">
+                    <small id="where"></small>
+                    <h2 id="title"></h2>
+                    <span id="state" role="status"></span>
+                    <small id="gatewayName"></small>
+                  </div>
+                </div>
+                <button type="button" id="selectText" disabled>
+                  Select text
+                </button>
+                <fieldset id="keyControls" disabled>
+                  <div id="keys" aria-label="Terminal keys"></div>
+                  <button type="button" id="typeOnly">Type only</button>
+                </fieldset>
+              </section>
+              <div id="inputRow">
+                <button
+                  id="back"
+                  type="button"
+                  aria-label="Sessions"
+                  title="Sessions"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"
+                    />
+                  </svg>
+                </button>
+                <button
+                  id="toolsToggle"
+                  type="button"
+                  aria-expanded="false"
+                  aria-controls="tools"
+                  aria-label="Tools"
+                  aria-describedby="state"
+                  title="Tools"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M3 7h3m6 0h9M3 17h9m6 0h3" />
+                    <circle cx="9" cy="7" r="3" />
+                    <circle cx="15" cy="17" r="3" />
+                  </svg>
+                </button>
+                <fieldset id="controls" disabled>
+                  <label class="sr" for="draft">Terminal input</label>
+                  <textarea
+                    id="draft"
+                    rows="1"
+                    placeholder="Command…"
+                    autocapitalize="none"
+                    autocomplete="off"
+                    spellcheck="false"
+                  ></textarea>
+                  <button class="primary" type="submit" title="Send + Enter">
+                    Send
+                  </button>
+                </fieldset>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

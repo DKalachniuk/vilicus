@@ -1,0 +1,43 @@
+# cargo-deny policy, checked in CI (`cargo deny check`). See https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisories: a vulnerability, an unsound crate or a yanked version anywhere in the tree
+# fails the check. "Unmaintained" fails only for the workspace's direct dependencies: the
+# transitive ones (today ttf-parser via winit's sctk-adwaita, and zvariant, zvariant_derive and
+# zbus_names via egui-winit's accesskit on Linux) can only be replaced upstream.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# The workspace is MIT. These are the licences the dependency tree uses (for any target);
+# every crate must be usable under at least one of them.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+private = { ignore = true }
+
+[bans]
+multiple-versions = "allow"
+# The workspace crates depend on each other by path without a version (they are not published).
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

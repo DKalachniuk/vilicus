@@ -1,0 +1,7 @@
+target/
+target-*/
+*.png
+dist/
+.benchmarks/
+# README screenshots (docs/screenshots.md) are tracked.
+!assets/screenshots/*.png

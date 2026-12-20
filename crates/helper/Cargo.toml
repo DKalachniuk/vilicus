@@ -1,0 +1,75 @@
+[package]
+name = "vilicus-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vilicus-protocol = { path = "../protocol" }
+vilicus-term = { path = "../term" }
+vilicus-build = { path = "../build" }
+vilicus-release = { path = "../release" }
+anyhow.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+portable-pty = "0.9"
+clap = { version = "4.6.9", features = ["derive"] }
+getrandom = "0.4.3"
+toml = "1.2.2"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+if-addrs = "0.15.0"
+vilicus-secure = { path = "../secure" }
+sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+shlex = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_IO",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    # The running image's current name (`update::current_path`):
+    "Win32_Storage_FileSystem",
+    # The tray icon (`tray.rs`):
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_UI_HiDpi",
+    # Local time for the summary schedule (`clock.rs`):
+    "Win32_System_Time",
+] }
+
+# A fake `claude` for the tests (`CARGO_BIN_EXE_fake_claude`); never shipped, since
+# `build-release.ps1` builds `-p vilicus` only. Its console calls need `Win32_System_Console`.
+[[bin]]
+name = "fake_claude"
+path = "src/bin/fake_claude.rs"
+test = false
+doc = false
+
+[dev-dependencies]
+vilicus-release = { path = "../release", features = ["test-util"] }
+tempfile = "3.27.0"
+vilicus-build = { path = "../build", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The Windows build number for the power tests (`RtlGetVersion`, `power.rs`):
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices"] }

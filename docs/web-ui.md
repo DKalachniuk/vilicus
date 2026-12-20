@@ -1,0 +1,96 @@
+# Phone access over the VPN
+
+Open Vilicus on the Windows or Linux computer that will serve the web UI. The gateway and
+browser assets are built into the desktop executable. To build it from source, run
+`cargo build --locked --release -p vilicus` (on Windows, first run `. .\scripts\dev-env.ps1`
+in PowerShell).
+
+1. Click **Web UI** at the bottom of the main window's sidebar (**Web** on the folded rail).
+2. Check the suggested LAN or VPN address and port, then click **Enable**.
+3. When the status shows **Running**, click **Open pairing card**. Connect your phone to the
+   same LAN or your VPN and scan the QR code. On first connection, compare the certificate
+   fingerprint with the one on the card.
+
+The background process serves the UI while the window is closed and remembers the address
+across restarts. If the computer comes back with a different LAN address (DHCP), and exactly one
+of its IPv4 addresses is in the old address's subnet for 30 seconds, the web UI moves there by
+itself and keeps its pairing code and paired phones. Phones see a new certificate fingerprint
+once, and a bookmark of the old address reaches it only through another gateway. To keep
+bookmarks working, give the computer a fixed address (a DHCP reservation). With no single
+replacement, the panel says the old address is gone; choose another one there. Use the same panel to open the HTTPS address, change it, see a startup error,
+or disable access. If the panel shows **Update needed**, restart the background process
+with the updated executable. On Windows, choose **Quit** in the Vilicus tray menu, then open
+the updated executable.
+
+On Linux, the gateway reads the desktop's settings from
+`${XDG_CONFIG_HOME:-$HOME/.config}/vilicus` and stores its TLS identity and pairing cards under
+`${XDG_STATE_HOME:-$HOME/.local/state}/vilicus/web`.
+
+The card also has a code for manual entry. A paired browser keeps a device signing key in
+IndexedDB, so pairing survives restarts and updates. The updated browser app removes any
+previously saved pairing code and uses it once to migrate the device. Browsers without device
+key support use a session cookie and need the card again when that cookie expires or the
+gateway restarts. To reset all phones enrolled here, stop the gateway, delete its pairing
+card and restart. Keep the card and the gateway's identity file when updating.
+
+## One phone bookmark for multiple machines
+
+Update the Vilicus background process on each Windows or Linux machine you want to serve the UI.
+Join the machines to the same Vilicus network. On **each** machine, enable web access on its own
+LAN or VPN address. Substitute that machine's reachable IP for the documentation address
+in `vilicus web --enable 192.0.2.10:7780`. Use the installed executable's full path if needed.
+The running background process picks this setting up within five seconds and starts the gateway
+again at the next login. Use `vilicus web --disable` to stop the embedded gateway. Stop a
+standalone `vilicus-web` on that address before enabling the embedded one. For a Windows
+firewall rule, pass the installed **vilicus.exe** path to `scripts/allow-web.ps1`.
+
+The phone must be able to reach each chosen address through the VPN and trust its HTTPS
+certificate. For managed devices, provision a certificate valid for each gateway IP, signed
+by a CA trusted on the phone. The gateway reads the PEM certificate chain and its private key from
+`identity-<IP>.pem` in the same directory as the pairing card (IPv6 colons become underscores).
+Keep the private key on its gateway. Browser certificate-warning exceptions can prevent service
+worker installation. After enabling a gateway, find its pairing card in
+`%LOCALAPPDATA%\vilicus\web` or `${XDG_STATE_HOME:-$HOME/.local/state}/vilicus/web`.
+
+Open any enabled gateway. Enter the pairing code from its card or from another connected
+gateway in the same Vilicus network. Updated gateways automatically exchange card verifiers
+over authenticated member connections. The gateway where you enter the code enrolls your phone.
+Once synced, a backup can also verify the card while its issuer is offline. Disabling the
+issuer’s Web UI or rotating its card withdraws the old code when the other gateways next sync.
+Bookmark that gateway or add it to the home screen. **Web gateways** in
+the session list shows the discovered addresses and the phone's ID. Wait for **Ready for failover**
+beside a second gateway. Connected members appear automatically when their Web UI is running.
+The readiness check confirms the backup accepted the phone's key over HTTPS. If the current gateway goes
+offline, the phone can open that same bookmark from its cached UI, reconnect through another
+member, and reattach to the session. The machine hosting the session must still be running.
+Unsent drafts are saved on this browser. Check the terminal after an interrupted send before
+sending again. Clearing this site's browser data removes the offline UI, drafts and pairing.
+
+To revoke one phone, run `vilicus web --devices IP:PORT` and
+`vilicus web --revoke IP:PORT PHONE_ID` on the gateway where it paired. Revocation reaches other
+gateways through their authenticated helper connections. If that gateway is offline, run the
+revoke command on each reachable gateway that learned the key. An isolated gateway retains its
+last known device list until it reconnects or you revoke the device there.
+
+The session list groups projects across machines. Choose **Group by → Machine** for the
+per-machine view. Claude sessions show their reported activity, including **Waiting for you**,
+**Working**, and **Stuck**. Tap a session to open its terminal and scrollback. **Send**
+types the draft and presses Enter. **Tools** holds **Type only** and terminal keys such
+as Esc and Ctrl+C. On a phone, press and hold a word in the terminal to select it.
+You can also open **Tools → Select text** to freeze the terminal in place. On a phone,
+tap the first and last characters to select a range, including across wrapped lines or
+scrollback. Tap **Copy selection**, then **Done** to resume live output. Leaving the page
+detaches the viewer. Reopening it restores the current
+screen. Terminal assets (xterm.js 6.0.0) are bundled in the executable.
+
+If Windows Firewall blocks the phone, use an administrator PowerShell on the gateway PC.
+Replace the example addresses below with the gateway IP and the phone's source address
+as seen by the PC (the VPN router's LAN address if it performs source NAT).
+
+```powershell
+.\scripts\allow-web.ps1 -ListenAddress 192.0.2.10 -RemoteAddress 198.51.100.7 -Executable .\target\release\vilicus.exe
+```
+
+The rule admits TCP on the chosen address and port for this executable and source.
+The script also disables a Windows-generated inbound TCP block for that executable if present.
+For a foreground gateway, run `vilicus web IP:PORT` in a terminal.

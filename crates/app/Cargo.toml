@@ -1,0 +1,48 @@
+[package]
+name = "vilicus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vilicus"
+path = "src/main.rs"
+
+[dependencies]
+vilicus-web = { path = "../web" }
+vilicus-build = { path = "../build" }
+vilicus-client = { path = "../client" }
+vilicus-helper = { path = "../helper" }
+vilicus-mcp = { path = "../mcp" }
+vilicus-protocol = { path = "../protocol" }
+vilicus-term = { path = "../term" }
+eframe = { version = "0.37", features = ["persistence"] }
+serde.workspace = true
+regex = "1"
+serde_json.workspace = true
+tempfile = "3.27.0"
+toml = "1.2.2"
+url = "2"
+open = { version = "5", features = ["shellexecute-on-windows"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["UI_Shell", "Win32_System_WinRT"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_UI_WindowsAndMessaging",
+    # The time of day in local time for the feed (`feed_view::local_offset_ms`):
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio.workspace = true
+
+# `tests/session_host.rs`: watching and stopping the host processes it starts.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+] }

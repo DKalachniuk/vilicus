@@ -1,0 +1,24 @@
+[package]
+name = "vilicus-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vilicus-client = { path = "../client" }
+vilicus-protocol = { path = "../protocol" }
+# `config` (helper.toml) and `projects::key`.
+vilicus-helper = { path = "../helper" }
+# The screen text of a plain session (`read_session`).
+vilicus-term = { path = "../term" }
+tokio.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+# Membership files for the network test.
+vilicus-build = { path = "../build" }
+# A fake background part whose greeting never ends.
+tokio-tungstenite.workspace = true

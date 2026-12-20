@@ -1,0 +1,62 @@
+name: Bug report
+description: Something in Vilicus doesn't work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For security problems, don't use this form: see
+        [SECURITY.md](https://github.com/drussilla/vilicus/blob/main/SECURITY.md).
+        Leave out tokens, network keys, pairing codes and private terminal contents.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+  - type: input
+    id: build
+    attributes:
+      label: Vilicus build id
+      description: Run `vilicus build-info` (on Windows `vilicus build-info | Out-Host`), or hover the machine in the sidebar.
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      multiple: true
+      options:
+        - Windows x64
+        - Windows ARM64
+        - Linux x64
+        - Phone / browser (web UI)
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS version
+      placeholder: Windows 11 24H2, Ubuntu 24.04, iOS 18 Safari, ...
+  - type: input
+    id: agents
+    attributes:
+      label: Agent CLI versions (if the bug involves an agent)
+      placeholder: "claude --version, codex --version"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log excerpt
+      description: |
+        The relevant lines of `helper.log` (Windows: `%LOCALAPPDATA%\vilicus\helper.log`,
+        Linux: `~/.local/state/vilicus/helper.log`). Remove machine names and addresses you
+        don't want to share.
+      render: text

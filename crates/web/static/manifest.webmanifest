@@ -1,0 +1,18 @@
+{
+  "id": "/",
+  "name": "Vilicus Sessions",
+  "short_name": "Vilicus",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#101015",
+  "theme_color": "#15151c",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

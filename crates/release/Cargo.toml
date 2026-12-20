@@ -1,0 +1,27 @@
+[package]
+name = "vilicus-release"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+test-util = []
+
+[dependencies]
+vilicus-build = { path = "../build" }
+ed25519-dalek = "3"
+sha2.workspace = true
+base64.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+vilicus-build = { path = "../build", features = ["test-util"] }
+tempfile = "3.27.0"
+
+[[bin]]
+name = "vilicus-release"
+path = "src/bin/vilicus-release.rs"
+test = false
+doc = false

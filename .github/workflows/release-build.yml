@@ -1,0 +1,132 @@
+name: Checked release archives
+
+on:
+  push:
+    tags: ['build-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+            target: x86_64-unknown-linux-gnu
+          - os: windows-2022
+            platform: windows-x64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            platform: windows-arm64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libudev-dev pkg-config
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - name: Build, check and package
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          RELEASE_TARGET: ${{ matrix.target }}
+          RELEASE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $commit = (git rev-parse HEAD).Trim()
+          $id = $commit.Substring(0, 7)
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cnotmatch '^build-(\d{8}T\d{6}Z-([0-9a-f]{7,40}))$' -or !$commit.StartsWith($Matches[2])) {
+              throw 'Build tag must contain the UTC build time and checked-out commit'
+            }
+            $id = $Matches[1]
+            $env:VILICUS_BUILD = $id
+            $env:VILICUS_PUBLISHED = '1'
+          }
+          $binary = ./scripts/release-binary.ps1 -Target $env:RELEASE_TARGET
+          $stage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'vilicus-package')
+          Copy-Item -LiteralPath $binary -Destination $stage.FullName
+          Copy-Item LICENSE, assets/fonts/Cascadia-LICENSE.txt -Destination $stage.FullName
+          Copy-Item crates/web/static/vendor/LICENSE (Join-Path $stage.FullName xterm-LICENSE.txt)
+          $base = "vilicus-$id-$env:RELEASE_PLATFORM"
+          if ($IsWindows) {
+            Compress-Archive -Path "$stage/*" -DestinationPath "$base.zip"
+          } else {
+            chmod +x (Join-Path $stage.FullName vilicus)
+            if ($LASTEXITCODE) { throw 'Could not set executable mode' }
+            tar -czf "$base.tar.gz" -C $stage.FullName vilicus LICENSE Cascadia-LICENSE.txt xterm-LICENSE.txt
+            if ($LASTEXITCODE) { throw 'tar failed' }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            vilicus-*-${{ matrix.platform }}.zip
+            vilicus-*-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+
+  # Tag builds only: one release manifest for the three platforms, signed with the publisher key
+  # (the VILICUS_SIGNING_KEY secret, see docs/signed-updates.md), added to each archive and
+  # uploaded beside them. Fails when the secret is missing or is not a key the build trusts.
+  sign:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Sign the release manifest
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          VILICUS_SIGNING_KEY: ${{ secrets.VILICUS_SIGNING_KEY }}
+        run: |
+          if (-not $env:VILICUS_SIGNING_KEY) { throw 'The VILICUS_SIGNING_KEY secret is not set (docs/signed-updates.md)' }
+          if ($env:GITHUB_REF_NAME -cnotmatch '^build-(\d{8}T\d{6}Z-[0-9a-f]{7,40})$') { throw 'Not a build tag' }
+          $id = $Matches[1]
+          $unpacked = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'unpacked')
+          $files = @()
+          foreach ($platform in 'windows-x64', 'windows-arm64') {
+            $dir = Join-Path $unpacked.FullName $platform
+            Expand-Archive -Path "packages/vilicus-$id-$platform.zip" -DestinationPath $dir
+            $files += '--file', ('windows/{0}={1}' -f $platform.Split('-')[1], (Join-Path $dir 'vilicus.exe'))
+          }
+          $linux = New-Item -ItemType Directory -Path (Join-Path $unpacked.FullName 'linux-x64')
+          tar -xzf "packages/vilicus-$id-linux-x64.tar.gz" -C $linux.FullName
+          if ($LASTEXITCODE) { throw 'tar failed' }
+          $files += '--file', ('linux/x64={0}' -f (Join-Path $linux.FullName 'vilicus'))
+          cargo run -p vilicus-release --release --quiet -- sign --build $id --out vilicus-release.json @files
+          if ($LASTEXITCODE) { throw 'Signing failed' }
+          # The key must be one this build's publisher-keys.txt trusts.
+          cargo run -p vilicus-release --release --quiet -- verify vilicus-release.json @files
+          if ($LASTEXITCODE) { throw 'The signed manifest does not verify against crates/release/publisher-keys.txt' }
+          foreach ($platform in 'windows-x64', 'windows-arm64') {
+            Compress-Archive -Path vilicus-release.json -DestinationPath "packages/vilicus-$id-$platform.zip" -Update
+          }
+          Copy-Item vilicus-release.json $linux.FullName
+          tar -czf "packages/vilicus-$id-linux-x64.tar.gz" -C $linux.FullName vilicus LICENSE Cascadia-LICENSE.txt xterm-LICENSE.txt vilicus-release.json
+          if ($LASTEXITCODE) { throw 'tar failed' }
+          Copy-Item vilicus-release.json packages/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-release
+          path: packages/*
+          if-no-files-found: error

@@ -1,0 +1,131 @@
+# Projects and direnv
+
+A project is a named folder on one machine. Sessions started in a project open in that
+folder and carry the project's name and a task label. Each machine keeps its own projects in
+`%APPDATA%\vilicus\projects.toml`; the app edits that file through the helper (**+ Project**),
+so don't edit it by hand (a file the helper can't read is left alone and projects can't be
+saved until you fix it).
+
+In **+ Project** or **Edit project**, click **Browse…** beside the machine whose folder you want.
+Choose a starting location on that machine, open subfolders, then click **Use this folder**.
+Save the form to apply your choice. You can also type a full path, including when a helper
+is too old to offer browsing.
+
+With **Load direnv** on, a project's sessions start with the environment of the folder's
+`.envrc`. That needs direnv for Windows, and the bash it runs the `.envrc` with (for example
+Git Bash), installed on every machine whose projects use it. Run `direnv allow` in the folder
+yourself: the helper never does. A project session that can't get its environment doesn't
+start, and neither does one whose `.envrc` loads no variables (as a denied one may); the app
+shows why. Plain sessions (**+ Shell**) never run direnv.
+
+Two optional keys in `%APPDATA%\vilicus\helper.toml` tell the helper where to find them:
+
+```toml
+direnv = 'C:\Tools\direnv.exe'                      # default: direnv on the PATH
+direnv_bash = 'C:\Program Files\Git\bin\bash.exe'   # sets DIRENV_BASH for direnv only
+```
+
+Set `direnv_bash` unless Git Bash comes first on the PATH the helper starts with: on a default
+Windows PATH, `bash` is `C:\Windows\System32\bash.exe` (the WSL launcher), which can't run an
+`.envrc`. A PowerShell profile that puts Git Bash first doesn't count: the helper starts at
+logon, without it.
+
+direnv keeps its allow list under `HOME`. Windows doesn't set `HOME`, so where it's unset the
+helper runs direnv with `HOME` set to your profile folder (`%USERPROFILE%`), the same place
+Git Bash uses. direnv reports everything bash's environment differs in, so a project session
+also gets what Git Bash itself sets (`MSYSTEM`, `TERM`, `EXEPATH`, `PLINK_PROTOCOL`, and Git's
+folders at the front of `PATH`), as a shell with direnv's hook would.
+
+Write these paths as TOML literal strings (single quotes). In a double-quoted string `\` starts
+an escape, so a path like `"C:\Tools\direnv.exe"` makes `helper.toml` unreadable, and with it
+the token. The helper reads these keys when it starts: quit it from the tray and start it
+again after changing them.
+
+## Using projects in the app
+
+The sidebar shows every machine's sessions as one tree: project → task → session. Each project
+has a colour and, per machine, a folder.
+
+- **+ Project** (below the tree) sets one up: a name, a colour from the palette of 8 swatches,
+  **Load direnv**, and a folder per machine (a full path, like `C:\Work\Acme`). Leave a
+  machine's folder empty if the project isn't there. If a folder doesn't exist on its machine
+  yet, Save says so under that field (`… doesn't exist on Laptop: it will be created`) and turns
+  into **Create folder and save**, which creates it there, with any missing parent folders.
+  Change the field and the offer goes away. A machine with an older Vilicus answers `Folder
+  not found` instead. A project's **⋯** menu has Edit (the same form) and Remove (its sessions
+  keep running).
+- **+** on a project's header starts a session for a new task: name it, choose the machine and the
+  command (default `claude`). **+ Session** on a task row starts another session for that task,
+  by default on the machine of the task's latest session. Both offer only the machines that
+  have a folder for the project and are online with a helper that supports projects; the form
+  shows a choice when there is more than one. Right-click a project session for **Rename
+  task…** and **Move to task…**.
+- **Close** in the session header, or a middle-click on its sidebar row, asks for confirmation.
+  If the PC is offline, confirming removes the session from this window immediately. The window
+  remembers the request across restarts and stops the session when it reconnects to that PC.
+- A task with one session fits on one row with its status dot, task name and machine.
+  Hover for the session title and **+ Session**. A task with several sessions lists each
+  under the task name.
+- A project with only one task (one session) or only its controller fits on its header line:
+  `Acme · Login bug · Laptop` with the status at the right end. A click selects the session;
+  there is nothing to fold.
+- **+ Shell** on a machine starts a plain session: no project, no direnv. Plain sessions are
+  listed under **Other sessions**.
+- Each project's colour shows on its sidebar row, on the folded rail and as a stripe on the
+  left of the header above the console.
+- Before sharing your screen, click the eye icon at the top of the sidebar or folded rail
+  to hide project names. Project colours and feed filters
+  stay visible, and new needs-you notifications use a generic message. Terminal output stays
+  visible and may contain sensitive text. This computer remembers the setting. Click the
+  crossed-out eye to show the names again.
+- **«** folds the sidebar to a thin rail. Each session keeps its status dot, grouped by project
+  colour. Click a dot to select it or hover for its state, project, task, title and machine. **»** unfolds it. A ⚠ at the
+  bottom means a machine is offline or its desktop is locked; hover for details. Folding
+  changes the console's size, and Vilicus then resizes the session to fit.
+- **Load direnv** needs direnv set up on each machine (see [Projects and
+  direnv](#projects-and-direnv)).
+- **Old helpers:** a machine whose `vilicus.exe` predates projects shows *Update the helper to
+  use projects here*. Its sessions still work and appear under **Other sessions**, but projects
+  can't be set up or started there until you update it.
+
+### Switch between recent sessions
+
+Press **Ctrl+Tab** to return to the previous session in this window. Hold **Ctrl** and
+tap **Tab** again to go further back. Release **Ctrl** to keep that session as the most
+recent one. From the feed, **Ctrl+Tab** returns to the last session you viewed.
+
+On supported Windows 11 systems, **Alt+Tab** can also show up to three recently viewed
+sessions alongside the Vilicus window. To see them, allow recent tabs under
+**Settings → System → Multitasking**. Selecting one brings its terminal to the front.
+Closing a session from the switcher still asks for confirmation.
+
+See [Restoring work after a restart](workspace-restore.md) for session recovery.
+
+## Selecting, copying and links
+
+- **Drag** over the console to select text; it is copied when you release the button, and a
+  short "Copied" note shows. **Ctrl+C** still goes to the program as an interrupt: the text is
+  already copied on release. In Claude Code (which takes the mouse itself) hold **Shift** while
+  dragging, and for **double-click** (a word) and **triple-click** (a line) too. **Shift+drag**
+  copies each displayed row on its own line, including blank lines and rows wrapped at the
+  edge of the console. While you are
+  scrolled back in the history a plain drag works there as well, even in Claude Code.
+- **Claude Code's own selection** (a plain drag in it): Claude Code copies the text itself and
+  shows its "copied" note. It asks the terminal to copy it (OSC 52), and Vilicus puts that on
+  this computer's clipboard while the window shows that session and has focus; a copy that comes
+  while the window is in the background is dropped. Claude Code also runs PowerShell's
+  `Set-Clipboard` on the computer the session runs on, and shows its note whether that worked or
+  not. Programs can't read the clipboard through the console.
+- **Ctrl+click** a link to open it in the default browser; the pane takes that click even when
+  the program has the mouse. Only `http://` and `https://` links that are visible as text are
+  found; a link hidden behind other text isn't seen. A `localhost` link printed by a remote
+  session opens on this computer, not on the remote one.
+- **Ctrl+click a file path** to open it on this computer. For names with spaces, you can select the
+  full path first, then Ctrl+click inside the highlight. Downloads start immediately. Relative
+  paths use the session’s last recorded directory or its launch directory. If the file can’t
+  be opened there, enter the source folder and choose **Retry**.
+- From a connected network member, the desktop saves the copy in
+  `Downloads/Vilicus/<project>/<task>/`. Existing copies get a numbered sibling. Transfers
+  lasting over 400 ms show progress and **Cancel** at the bottom right, including after switching
+  sessions. Supported documents open with their associated app. For other file types, choose
+  **Show in folder**. Local sessions open the original file.
