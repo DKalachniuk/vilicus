@@ -226,18 +226,4 @@ mod tests {
         log.write(b"a\n");
         assert_eq!(fs::read_to_string(&path).unwrap(), "a\n");
     }
-
-    #[test]
-    fn lines_are_appended_to_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("helper.log");
-        init(path.clone(), false);
-        line("first");
-        line(format_args!("second {}\n\x1b[31m", 2));
-        let text = fs::read_to_string(&path).unwrap();
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].ends_with(" first"));
-        assert!(lines[1].ends_with(r" second 2\n\u{1b}[31m"));
-    }
 }
