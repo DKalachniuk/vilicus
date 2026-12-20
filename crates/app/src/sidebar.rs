@@ -2366,13 +2366,8 @@ fn machine_entry(
     if v.online && !v.projects_feature {
         note(ui, project_form::OLD_HELPER, color(theme::TEXT_DIM), 18);
     }
-    if let Some((text, warning)) = &v.update_note {
-        let rgb = if *warning {
-            theme::WARNING
-        } else {
-            theme::TEXT_DIM
-        };
-        note(ui, text, color(rgb), 18);
+    if let Some(text) = &v.update_note {
+        note(ui, text, color(theme::WARNING), 18);
     }
     if let Some(form) = form.filter(|f| f.open) {
         shell_form(ui, m, scope, form, action);
@@ -3276,8 +3271,7 @@ mod tests {
             build: "20261125T120000Z-abc1234".into(),
             reason: "didn't come up within 30 s".into(),
         };
-        machines[0].update_note =
-            crate::tree::update_note(&vilicus_client::UpdateNote::None, Some(&failed));
+        machines[0].update_note = crate::tree::update_note(Some(&failed));
         let mut state = state_for(&machines);
         let (_, shapes) = frames_restart(
             &ctx,

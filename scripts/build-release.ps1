@@ -1,15 +1,14 @@
 # Builds release executables into dist\<arch>\ (arm64 and, on an ARM64 machine, also x64).
 # Run from anywhere: .\scripts\build-release.ps1 [-Publish [-SigningKeyFile FILE]]
 # Every build is stamped with a build id (UTC time + commit, "-dirty" for uncommitted changes),
-# the same for both processor types. -Publish marks the build as published: only published
-# builds spread to other machines through the updater, so it refuses to build a tree with
-# uncommitted changes. Without it the build carries an id but is never offered to others.
+# the same for both processor types. -Publish requires a clean tree and marks a build as
+# published. Automatic updates also require publishing the signed assets on GitHub Releases.
 # After each copy into dist it checks the exe's PE machine and that its bytes carry the build
 # stamp "VILICUS-STAMP-v1|<id>|1|END" with -Publish, "...|0|END" without (a byte scan, no
 # process start), and throws otherwise.
 # -Publish also signs a release manifest (vilicus-release.json, see docs\signed-updates.md) for
 # the built exes with the publisher's secret key, from -SigningKeyFile or the environment variable
-# VILICUS_SIGNING_KEY, and puts a copy next to each exe: a window only offers a build whose
+# VILICUS_SIGNING_KEY, and puts a copy next to each exe: a helper only installs a build whose
 # manifest is signed by a key in crates\release\publisher-keys.txt. It throws before building
 # when there is no key, and after signing when that key is not one the build trusts.
 # Leaves the caller's environment variables and current directory as they were.

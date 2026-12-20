@@ -23,12 +23,15 @@ serde_json.workspace = true
 if-addrs = "0.15.0"
 vilicus-secure = { path = "../secure" }
 sha2.workspace = true
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 shlex = "2"
 
 [target.'cfg(windows)'.dependencies]
+# Use the Windows certificate store for release downloads.
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_RemoteDesktop",

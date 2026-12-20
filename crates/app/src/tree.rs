@@ -7,8 +7,7 @@ use std::collections::BTreeMap;
 use vilicus_build::{Build, BuildId};
 use vilicus_client::{
     ClaudeInfo, ClaudeState, Client, ConnState, ControllerClaim, ControllerInfo, FailedUpdate,
-    FeedEntry, JoinProgress, JoinRequestInfo, NearbyMachine, ProjectInfo, SessionInfo, UpdateNote,
-    Uuid,
+    FeedEntry, JoinProgress, JoinRequestInfo, NearbyMachine, ProjectInfo, SessionInfo, Uuid,
 };
 
 use crate::theme;
@@ -68,8 +67,8 @@ pub struct MachineView {
     /// The build the helper runs (kept while offline); `None` for a development build or a
     /// helper that doesn't say.
     pub build: Option<Build>,
-    /// What to say about sending a build to this machine, and whether it is a warning.
-    pub update_note: Option<(String, bool)>,
+    /// The last failed update reported by the helper, if any.
+    pub update_note: Option<String>,
     /// This computer's own machine (its helper reports `COMPUTERNAME` as its hostname).
     pub local: bool,
     /// The path of the helper's exe on its machine.
@@ -195,7 +194,7 @@ pub fn machine_views(client: &Client, computer_name: &str) -> Vec<MachineView> {
                         id,
                         published: s.helper.published,
                     }),
-                update_note: update_note(&s.update, s.helper.failed.as_ref()),
+                update_note: update_note(s.helper.failed.as_ref()),
                 local: matches!(&s.conn, ConnState::Connected { hostname, .. }
                     if !computer_name.is_empty() && hostname.eq_ignore_ascii_case(computer_name)),
                 exe: s.helper.exe.clone(),
@@ -277,35 +276,9 @@ fn short(build: &str) -> String {
     BuildId::parse(build).map_or_else(|| build.to_owned(), |id| id.short())
 }
 
-/// The line under a machine about sending a build to it, and whether it is a warning. A
-/// transfer in progress or a refusal wins over the helper's failed-update record.
-pub fn update_note(note: &UpdateNote, failed: Option<&FailedUpdate>) -> Option<(String, bool)> {
-    match note {
-        UpdateNote::Sending { build, sent, size } => {
-            let pct = if *size == 0 {
-                0
-            } else {
-                sent.saturating_mul(100) / size
-            };
-            Some((format!("sending build {} ({pct} %)", short(build)), false))
-        }
-        UpdateNote::Installing { build } => {
-            Some((format!("installing build {}", short(build)), false))
-        }
-        UpdateNote::Refused { build, reason } => Some((
-            format!("update to {} refused: {reason}", short(build)),
-            true,
-        )),
-        UpdateNote::Broken { build, reason } => {
-            Some((format!("update to {} failed: {reason}", short(build)), true))
-        }
-        UpdateNote::None => failed.map(|f| {
-            (
-                format!("update to {} failed: {}", short(&f.build), f.reason),
-                true,
-            )
-        }),
-    }
+/// The latest failed update reported by the helper, shown as a warning.
+pub fn update_note(failed: Option<&FailedUpdate>) -> Option<String> {
+    failed.map(|f| format!("update to {} failed: {}", short(&f.build), f.reason))
 }
 
 /// What projects are merged by: the name trimmed and lower-cased.
@@ -537,61 +510,18 @@ mod tests {
 
     #[test]
     fn update_note_texts() {
-        use vilicus_client::UpdateNote as N;
         let b = "20261125T120000Z-abc1234".to_string();
         let short = "2026-11-25 12:00 abc1234";
-        let note = |n: &N| update_note(n, None);
-        assert_eq!(note(&N::None), None);
-        assert_eq!(
-            note(&N::Sending {
-                build: b.clone(),
-                sent: 50,
-                size: 200
-            }),
-            Some((format!("sending build {short} (25 %)"), false))
-        );
-        assert_eq!(
-            note(&N::Installing { build: b.clone() }),
-            Some((format!("installing build {short}"), false))
-        );
-        assert_eq!(
-            note(&N::Refused {
-                build: b.clone(),
-                reason: "folder not writable".into()
-            }),
-            Some((
-                format!("update to {short} refused: folder not writable"),
-                true
-            ))
-        );
-        assert_eq!(
-            note(&N::Broken {
-                build: b.clone(),
-                reason: "cut off".into()
-            }),
-            Some((format!("update to {short} failed: cut off"), true))
-        );
+        assert_eq!(update_note(None), None);
         let failed = FailedUpdate {
             build: b,
             reason: "didn't come up within 30 s".into(),
         };
         assert_eq!(
-            update_note(&N::None, Some(&failed)),
-            Some((
-                format!("update to {short} failed: didn't come up within 30 s"),
-                true
+            update_note(Some(&failed)),
+            Some(format!(
+                "update to {short} failed: didn't come up within 30 s"
             ))
-        );
-        assert_eq!(
-            update_note(
-                &N::Installing {
-                    build: failed.build.clone()
-                },
-                Some(&failed)
-            )
-            .map(|n| n.1),
-            Some(false),
-            "a transfer in progress wins over the old failure"
         );
     }
 

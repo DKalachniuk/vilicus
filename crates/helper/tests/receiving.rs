@@ -1,13 +1,13 @@
 #![cfg(windows)]
-//! Receiving an update file: the wire exchange, the checks and the clean-up; and installing it
-//! at a quiet moment. Every folder is a temp dir and every "exe" a plain file; the hand-over is
-//! a hook (`on_checked` or `on_placed`) that records what it was given.
+//! GitHub release checks using in-memory assets, test keys and scratch folders.
+//! The watcher hand-over is a hook that records what it was given.
 
 #[allow(dead_code)] // each test file uses only part of it
 mod common;
 
 use std::{
     fs,
+    io::{Cursor, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
@@ -23,9 +23,9 @@ use sha2::{Digest, Sha256};
 use vilicus_build::{Arch, Build, BuildId, testing::fake_exe};
 use vilicus_helper::{
     Hub, HubConfig,
-    update::{Checked, MAX_SIZE, PIECE, Placed, UpdateConfig, record_failed},
+    update::{Checked, MAX_SIZE, Placed, UpdateConfig, check_release, record_failed},
 };
-use vilicus_protocol::{ClientMsg, FEATURE_UPDATE, FailedUpdate, ServerMsg, UpdateStatus};
+use vilicus_protocol::{ClientMsg, FEATURE_UPDATE, FailedUpdate, ServerMsg};
 use vilicus_release::{WINDOWS, testing as signing};
 
 const RUNNING: &str = "20261125T120000Z-aaaaaaa";
@@ -43,7 +43,7 @@ fn machine(arch: Arch) -> u16 {
     }
 }
 
-/// A fake exe of about 600 KB (three pieces) for this machine's processor type.
+/// A fake executable that compresses well.
 fn exe_bytes(arch: Arch, stamp: &str) -> Vec<u8> {
     let mut bytes = fake_exe(machine(arch), Some(stamp));
     bytes.extend((0..600_000u32).map(|i| (i % 251) as u8));
@@ -131,28 +131,16 @@ async fn start_hub(update: UpdateConfig) -> (SocketAddr, common::TestHub) {
 
 async fn connect(addr: SocketAddr) -> Ws {
     let (ws, features) = connect_with_features(addr, TOKEN, &["projects", FEATURE_UPDATE]).await;
-    assert!(features.iter().any(|f| f == FEATURE_UPDATE));
+    assert!(!features.iter().any(|f| f == FEATURE_UPDATE));
     ws
 }
 
-async fn status(ws: &mut Ws) -> UpdateStatus {
-    loop {
-        match next(ws, TIMEOUT).await {
-            Next::Msg(ServerMsg::Update { status }) => return status,
-            Next::Msg(ServerMsg::Error { message, .. }) => panic!("error: {message}"),
-            Next::Msg(_) => {}
-            other => panic!("expected an update status, got {other:?}"),
-        }
-    }
-}
-
-/// A release manifest of build `build` for this machine, signed with the trusted test key.
-fn manifest(build: &str, size: u64, sha256: &str) -> Option<String> {
-    Some(signing::signed(
+fn manifest(build: &str, size: u64, sha256: &str) -> String {
+    signing::signed(
         &signing::key(1),
         build,
         &[(WINDOWS, Arch::current(), size, sha256)],
-    ))
+    )
 }
 
 fn begin(build: &str, bytes: &[u8]) -> ClientMsg {
@@ -160,44 +148,36 @@ fn begin(build: &str, bytes: &[u8]) -> ClientMsg {
         build: build.into(),
         size: bytes.len() as u64,
         sha256: sha(bytes),
-        manifest: manifest(build, bytes.len() as u64, &sha(bytes)),
+        manifest: Some(manifest(build, bytes.len() as u64, &sha(bytes))),
     }
 }
 
-async fn begin_and_status(ws: &mut Ws, msg: ClientMsg) -> UpdateStatus {
-    send(ws, msg).await;
-    status(ws).await
+fn zip(name: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file(name, zip::write::SimpleFileOptions::default())
+        .unwrap();
+    archive.write_all(bytes).unwrap();
+    archive.finish().unwrap().into_inner()
 }
 
-/// Sends every piece; returns the answers.
-async fn send_pieces(ws: &mut Ws, bytes: &[u8]) -> Vec<UpdateStatus> {
-    let mut answers = Vec::new();
-    for (i, piece) in bytes.chunks(PIECE).enumerate() {
-        send(
-            ws,
-            ClientMsg::UpdatePiece {
-                offset: (i * PIECE) as u64,
-                data: piece.to_vec(),
-            },
-        )
-        .await;
-        answers.push(status(ws).await);
-    }
-    answers
-}
-
-fn refused(reason: &str) -> UpdateStatus {
-    UpdateStatus::Refused {
-        reason: reason.into(),
-    }
-}
-
-fn is_broken(s: &UpdateStatus) -> bool {
-    matches!(s, UpdateStatus::Broken { .. })
+fn release(hub: &Hub, bytes: &[u8]) -> anyhow::Result<()> {
+    check_release(hub, |name, limit| {
+        if name == vilicus_release::FILE_NAME {
+            assert_eq!(limit, vilicus_release::MAX_ENVELOPE as u64);
+            return Ok(manifest(NEWER, bytes.len() as u64, &sha(bytes)).into_bytes());
+        }
+        assert_eq!(
+            name,
+            format!("vilicus-{NEWER}-windows-{}.zip", Arch::current().as_str())
+        );
+        assert_eq!(limit, MAX_SIZE);
+        Ok(zip("vilicus.exe", bytes))
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auth_ok_announces_update_and_the_build() {
+async fn auth_ok_announces_the_build_without_offering_peer_updates() {
     let (addr, _hub, setup) = start(running(true)).await;
     let mut ws = common::open(addr).await;
     send(
@@ -222,7 +202,7 @@ async fn auth_ok_announces_update_and_the_build() {
     else {
         panic!("expected auth_ok");
     };
-    assert!(features.iter().any(|f| f == FEATURE_UPDATE));
+    assert!(!features.iter().any(|f| f == FEATURE_UPDATE));
     assert!(features.iter().any(|f| f == "projects"));
     assert_eq!(build.as_deref(), Some(RUNNING));
     assert!(published);
@@ -255,597 +235,141 @@ async fn without_update_config_nothing_is_announced() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_newer_published_file_arrives_checked() {
+#[tokio::test]
+async fn even_a_trusted_build_cannot_arrive_over_a_machine_connection() {
     let (addr, _hub, setup) = start(running(true)).await;
     let mut ws = connect(addr).await;
     let bytes = good(NEWER);
-    assert_eq!(
-        begin_and_status(&mut ws, begin(NEWER, &bytes)).await,
-        UpdateStatus::Go
-    );
-    let answers = send_pieces(&mut ws, &bytes).await;
-    let (last, acks) = answers.split_last().unwrap();
-    assert!(acks.len() >= 2, "several pieces");
-    for (i, ack) in acks.iter().enumerate() {
-        assert_eq!(
-            *ack,
-            UpdateStatus::Ack {
-                next: ((i + 1) * PIECE) as u64
-            }
-        );
-    }
-    assert_eq!(*last, UpdateStatus::Installing);
-    let checked = setup.checked.recv_timeout(TIMEOUT).expect("on_checked");
-    assert_eq!(checked.build, id(NEWER));
-    assert_eq!(fs::read(&checked.temp).unwrap(), bytes);
-    assert_eq!(checked.temp.parent(), setup.exe().parent());
-    assert_eq!(
-        Some(checked.manifest),
-        manifest(NEWER, bytes.len() as u64, &sha(&bytes))
-    );
-    assert!(setup.checked.try_recv().is_err(), "called once");
-    // The claim is kept while installing: another sender is told Busy.
-    let mut second = connect(addr).await;
-    assert_eq!(
-        begin_and_status(&mut second, begin(NEWER, &bytes)).await,
-        UpdateStatus::Busy
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refusals() {
-    struct Row {
-        name: &'static str,
-        running: Option<Build>,
-        failed: Option<FailedUpdate>,
-        build: &'static str,
-        size: Option<u64>,
-        /// Make `cfg.exe` a path under a regular file.
-        unwritable: bool,
-        reason: Box<dyn Fn(&Path) -> String>,
-    }
-    let short = |t: &str| id(t).short();
-    let rows = vec![
-        Row {
-            name: "older build",
-            running: running(true),
-            failed: None,
-            build: OLDER,
-            size: None,
-            unwritable: false,
-            reason: Box::new(move |_| {
-                format!(
-                    "build {} is not newer than the running build {}",
-                    id(OLDER).short(),
-                    id(RUNNING).short()
-                )
-            }),
-        },
-        Row {
-            name: "same build",
-            running: running(true),
-            failed: None,
-            build: RUNNING,
-            size: None,
-            unwritable: false,
-            reason: Box::new(move |_| {
-                format!(
-                    "build {} is not newer than the running build {}",
-                    id(RUNNING).short(),
-                    id(RUNNING).short()
-                )
-            }),
-        },
-        Row {
-            name: "development build",
-            running: None,
-            failed: None,
-            build: NEWER,
-            size: None,
-            unwritable: false,
-            reason: Box::new(|_| "this machine runs a development build".into()),
-        },
-        Row {
-            name: "unparsable build",
-            running: running(true),
-            failed: None,
-            build: "not-a-build",
-            size: None,
-            unwritable: false,
-            reason: Box::new(|_| "\"not-a-build\" is not a build id".into()),
-        },
-        Row {
-            name: "failed before",
-            running: running(true),
-            failed: Some(FailedUpdate {
-                build: NEWER.into(),
-                reason: "did not start".into(),
-            }),
-            build: NEWER,
-            size: None,
-            unwritable: false,
-            reason: Box::new(move |_| {
-                format!("build {} failed here before: did not start", short(NEWER))
-            }),
-        },
-        Row {
-            name: "size 0",
-            running: running(true),
-            failed: None,
-            build: NEWER,
-            size: Some(0),
-            unwritable: false,
-            reason: Box::new(|_| format!("a file of 0 bytes is not acceptable (1 to {MAX_SIZE})")),
-        },
-        Row {
-            name: "too large",
-            running: running(true),
-            failed: None,
-            build: NEWER,
-            size: Some(MAX_SIZE + 1),
-            unwritable: false,
-            reason: Box::new(|_| {
-                format!(
-                    "a file of {} bytes is not acceptable (1 to {MAX_SIZE})",
-                    MAX_SIZE + 1
-                )
-            }),
-        },
-        Row {
-            name: "unwritable folder",
-            running: running(true),
-            failed: None,
-            build: NEWER,
-            size: None,
-            unwritable: true,
-            reason: Box::new(|exe| format!("can't write next to {}: ", exe.display())),
-        },
-    ];
-    for row in rows {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = if row.unwritable {
-            let file = dir.path().join("a-file");
-            fs::write(&file, b"x").unwrap();
-            file.join("vilicus.exe")
-        } else {
-            dir.path().join("vilicus.exe")
-        };
-        let failed_file = dir.path().join("failed.toml");
-        if let Some(failed) = &row.failed {
-            record_failed(&failed_file, failed).unwrap();
-        }
-        let (cfg, checked) = config(exe.clone(), row.running.clone(), failed_file);
-        let (addr, _hub) = start_hub(cfg).await;
-        let mut ws = connect(addr).await;
-        let bytes = good(NEWER);
-        let msg = ClientMsg::UpdateBegin {
-            build: row.build.into(),
-            size: row.size.unwrap_or(bytes.len() as u64),
-            sha256: sha(&bytes),
-            manifest: manifest(NEWER, bytes.len() as u64, &sha(&bytes)),
-        };
-        let got = begin_and_status(&mut ws, msg).await;
-        let want = (row.reason)(&exe);
-        match got {
-            UpdateStatus::Refused { reason } if row.unwritable => {
-                assert!(reason.starts_with(&want), "{}: {reason}", row.name)
-            }
-            other => assert_eq!(other, refused(&want), "{}", row.name),
-        }
-        assert!(temp_files(dir.path()).is_empty(), "{}: temp file", row.name);
-        assert!(checked.try_recv().is_err(), "{}", row.name);
-        // Nothing is held: the next sender is not told Busy.
-        let again = begin_and_status(&mut ws, begin(NEWER, &bytes)).await;
-        assert_ne!(again, UpdateStatus::Busy, "{}: claim held", row.name);
-    }
-}
-
-/// An offer is refused before anything is written unless a manifest signed by a trusted key
-/// names exactly the offered file for this machine.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn offers_without_a_trusted_signed_manifest_are_refused() {
-    let current = Arch::current();
-    let other = match current {
-        Arch::Arm64 => Arch::X64,
-        Arch::X64 => Arch::Arm64,
-    };
-    let bytes = good(NEWER);
-    let (size, hash) = (bytes.len() as u64, sha(&bytes));
-    let signed_by = |key: u8, build: &str, files: &[(&str, Arch, u64, &str)]| {
-        Some(signing::signed(&signing::key(key), build, files))
-    };
-    // The payload of a manifest for this file under the signature of one for another file.
-    let tampered = {
-        let parse = |text: Option<String>| -> serde_json::Value {
-            serde_json::from_str(&text.unwrap()).unwrap()
-        };
-        let mut v = parse(manifest(NEWER, size, &sha(b"another file")));
-        v["payload"] = parse(manifest(NEWER, size, &hash))["payload"].clone();
-        Some(v.to_string())
-    };
-    let cases: Vec<(&str, Option<String>, &str)> = vec![
-        (
-            "no manifest (an older window)",
-            None,
-            "carries no signed release manifest",
-        ),
-        (
-            "an untrusted key",
-            signed_by(2, NEWER, &[(WINDOWS, current, size, &hash)]),
-            "keys this build doesn't trust",
-        ),
-        ("a changed payload", tampered, "is not valid"),
-        ("not json", Some("{".into()), "can't be read"),
-        (
-            "another build",
-            signed_by(1, OLDER, &[(WINDOWS, current, size, &hash)]),
-            "is for build",
-        ),
-        (
-            "only the other processor type",
-            signed_by(1, NEWER, &[(WINDOWS, other, size, &hash)]),
-            "names no file for windows",
-        ),
-        (
-            "only linux",
-            signed_by(1, NEWER, &[(vilicus_release::LINUX, current, size, &hash)]),
-            "names no file for windows",
-        ),
-        (
-            "another size",
-            signed_by(1, NEWER, &[(WINDOWS, current, size + 1, &hash)]),
-            "not the one the signed manifest names",
-        ),
-        (
-            "another hash",
-            signed_by(1, NEWER, &[(WINDOWS, current, size, &sha(b"x"))]),
-            "not the one the signed manifest names",
-        ),
-    ];
-    let (addr, _hub, setup) = start(running(true)).await;
-    let mut ws = connect(addr).await;
-    for (name, manifest, want) in cases {
-        let msg = ClientMsg::UpdateBegin {
-            build: NEWER.into(),
-            size,
-            sha256: hash.clone(),
-            manifest,
-        };
-        match begin_and_status(&mut ws, msg).await {
-            UpdateStatus::Refused { reason } => {
-                assert!(reason.contains(want), "{name}: {reason}")
-            }
-            other => panic!("{name}: {other:?}"),
-        }
-        assert!(setup.temp_files().is_empty(), "{name}: temp file");
-    }
-    // Nothing was held: a properly signed offer goes ahead.
-    assert_eq!(
-        begin_and_status(&mut ws, begin(NEWER, &bytes)).await,
-        UpdateStatus::Go
-    );
-}
-
-/// A build with no publisher key compiled in takes no updates at all.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_build_without_publisher_keys_takes_no_updates() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut cfg, checked) = config(
-        dir.path().join("vilicus.exe"),
-        running(true),
-        dir.path().join("failed.toml"),
-    );
-    cfg.keys = vilicus_release::Keys::default();
-    let (addr, _hub) = start_hub(cfg).await;
-    let mut ws = connect(addr).await;
-    let bytes = good(NEWER);
-    match begin_and_status(&mut ws, begin(NEWER, &bytes)).await {
-        UpdateStatus::Refused { reason } => {
-            assert!(reason.contains("trusts no publisher key"), "{reason}")
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(checked.try_recv().is_err());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checks_after_the_last_piece() {
-    let current = Arch::current();
-    let other = match current {
-        Arch::Arm64 => Arch::X64,
-        Arch::X64 => Arch::Arm64,
-    };
-    let good_bytes = good(NEWER);
-    let cases: Vec<(&str, Vec<u8>, String)> = vec![
-        ("wrong sha256", good_bytes.clone(), sha(b"something else")),
-        (
-            "wrong arch",
-            exe_bytes(other, &format!("{NEWER}|1")),
-            String::new(),
-        ),
-        (
-            "unpublished",
-            exe_bytes(current, &format!("{NEWER}|0")),
-            String::new(),
-        ),
-        (
-            "other id in the stamp",
-            exe_bytes(current, "20261125T140000Z-ddddddd|1"),
-            String::new(),
-        ),
-        (
-            "no stamp",
-            {
-                let mut b = fake_exe(machine(current), None);
-                b.extend(std::iter::repeat_n(7u8, 1000));
-                b
-            },
-            String::new(),
-        ),
-    ];
-    for (name, bytes, sha_override) in cases {
-        let (addr, _hub, setup) = start(running(true)).await;
-        let mut ws = connect(addr).await;
-        let announced = if sha_override.is_empty() {
-            sha(&bytes)
-        } else {
-            sha_override
-        };
-        let msg = ClientMsg::UpdateBegin {
-            build: NEWER.into(),
-            size: bytes.len() as u64,
-            sha256: announced.clone(),
-            manifest: manifest(NEWER, bytes.len() as u64, &announced),
-        };
-        assert_eq!(begin_and_status(&mut ws, msg).await, UpdateStatus::Go);
-        let answers = send_pieces(&mut ws, &bytes).await;
-        assert!(is_broken(answers.last().unwrap()), "{name}: {answers:?}");
-        assert!(setup.checked.try_recv().is_err(), "{name}: hook called");
-        assert!(setup.temp_files().is_empty(), "{name}: temp file left");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pieces_out_of_order_break_the_transfer() {
-    let (addr, _hub, setup) = start(running(true)).await;
-    let bytes = good(NEWER);
-    // A gap, a repeat and a piece past the end.
-    let faults: Vec<(u64, Vec<u8>)> = vec![
-        (PIECE as u64, bytes[PIECE..2 * PIECE].to_vec()),
-        (0, bytes[..PIECE].to_vec()),
-        (0, vec![0; bytes.len() + 1]),
-    ];
-    for (i, (offset, data)) in faults.into_iter().enumerate() {
-        let mut ws = connect(addr).await;
-        assert_eq!(
-            begin_and_status(&mut ws, begin(NEWER, &bytes)).await,
-            UpdateStatus::Go
-        );
-        if i == 1 {
-            // The first piece is fine, the repeat of it is not.
-            send(
-                &mut ws,
-                ClientMsg::UpdatePiece {
-                    offset: 0,
-                    data: bytes[..PIECE].to_vec(),
-                },
-            )
-            .await;
-            assert_eq!(
-                status(&mut ws).await,
-                UpdateStatus::Ack { next: PIECE as u64 }
-            );
-        }
-        send(&mut ws, ClientMsg::UpdatePiece { offset, data }).await;
-        assert!(is_broken(&status(&mut ws).await), "fault {i}");
-        assert!(setup.temp_files().is_empty(), "fault {i}: temp file left");
-        // The transfer is gone: a piece now is broken too, and a new begin is welcome.
-        send(
-            &mut ws,
-            ClientMsg::UpdatePiece {
-                offset: 0,
-                data: vec![1],
-            },
-        )
-        .await;
-        assert!(is_broken(&status(&mut ws).await), "fault {i}: no transfer");
-        assert_eq!(
-            begin_and_status(&mut ws, begin(NEWER, &bytes)).await,
-            UpdateStatus::Go,
-            "fault {i}: claim was kept"
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_second_sender_gets_busy_until_the_first_is_done() {
-    let (addr, _hub, setup) = start(running(true)).await;
-    let bytes = good(NEWER);
-    let mut first = connect(addr).await;
-    assert_eq!(
-        begin_and_status(&mut first, begin(NEWER, &bytes)).await,
-        UpdateStatus::Go
-    );
-    send(
-        &mut first,
-        ClientMsg::UpdatePiece {
-            offset: 0,
-            data: bytes[..PIECE].to_vec(),
-        },
-    )
-    .await;
-    assert_eq!(
-        status(&mut first).await,
-        UpdateStatus::Ack { next: PIECE as u64 }
-    );
-    let mut second = connect(addr).await;
-    assert_eq!(
-        begin_and_status(&mut second, begin(NEWER, &bytes)).await,
-        UpdateStatus::Busy
-    );
-    drop(first);
-    // The first connection's end is noticed on the server's own time.
-    let deadline = std::time::Instant::now() + TIMEOUT;
-    loop {
-        match begin_and_status(&mut second, begin(NEWER, &bytes)).await {
-            UpdateStatus::Go => break,
-            UpdateStatus::Busy if std::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(50)).await
-            }
-            other => panic!("expected go after the first connection dropped: {other:?}"),
-        }
-    }
-    drop(setup);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropped_connection_discards_the_transfer() {
-    let (addr, _hub, setup) = start(running(true)).await;
-    let bytes = good(NEWER);
-    let mut ws = connect(addr).await;
-    assert_eq!(
-        begin_and_status(&mut ws, begin(NEWER, &bytes)).await,
-        UpdateStatus::Go
-    );
-    send(
-        &mut ws,
-        ClientMsg::UpdatePiece {
-            offset: 0,
-            data: bytes[..PIECE].to_vec(),
-        },
-    )
-    .await;
-    assert_eq!(
-        status(&mut ws).await,
-        UpdateStatus::Ack { next: PIECE as u64 }
-    );
-    assert_eq!(setup.temp_files().len(), 1, "a temp file while receiving");
-    drop(ws);
-    let deadline = std::time::Instant::now() + TIMEOUT;
-    while !setup.temp_files().is_empty() {
-        assert!(std::time::Instant::now() < deadline, "temp file left");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let mut again = connect(addr).await;
-    assert_eq!(
-        begin_and_status(&mut again, begin(NEWER, &bytes)).await,
-        UpdateStatus::Go
-    );
-    assert!(setup.checked.try_recv().is_err(), "nothing was checked");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_silent_sender_loses_its_transfer() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut cfg, checked) = config(
-        dir.path().join("vilicus.exe"),
-        running(true),
-        dir.path().join("failed.toml"),
-    );
-    let idle = Duration::from_millis(500);
-    cfg.transfer_idle = idle;
-    let (addr, _hub) = start_hub(cfg).await;
-    let bytes = good(NEWER);
-    let mut first = connect(addr).await;
-    assert_eq!(
-        begin_and_status(&mut first, begin(NEWER, &bytes)).await,
-        UpdateStatus::Go
-    );
-    send(
-        &mut first,
-        ClientMsg::UpdatePiece {
-            offset: 0,
-            data: bytes[..PIECE].to_vec(),
-        },
-    )
-    .await;
-    assert_eq!(
-        status(&mut first).await,
-        UpdateStatus::Ack { next: PIECE as u64 }
-    );
-    let silent_from = Instant::now();
-    let first_temp = temp_files(dir.path());
-    assert_eq!(first_temp.len(), 1);
-    // The first sender stays connected and says nothing more (a laptop asleep mid-transfer).
-    let mut second = connect(addr).await;
-    let deadline = silent_from + idle + Duration::from_secs(5);
-    loop {
-        match begin_and_status(&mut second, begin(NEWER, &bytes)).await {
-            UpdateStatus::Go => break,
-            UpdateStatus::Busy if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(50)).await
-            }
-            other => panic!("expected go once the first transfer stalled: {other:?}"),
-        }
-    }
-    assert!(
-        silent_from.elapsed() >= idle,
-        "discarded after only {:?}",
-        silent_from.elapsed()
-    );
-    assert!(
-        !dir.path().join(&first_temp[0]).exists(),
-        "the stalled transfer's file is left"
-    );
-    // The first connection is still served: its transfer is gone.
-    send(
-        &mut first,
-        ClientMsg::UpdatePiece {
-            offset: PIECE as u64,
-            data: bytes[PIECE..2 * PIECE].to_vec(),
-        },
-    )
-    .await;
-    assert!(is_broken(&status(&mut first).await));
-    assert!(checked.try_recv().is_err(), "nothing was checked");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_new_begin_on_the_same_connection_replaces_the_transfer() {
-    let (addr, _hub, setup) = start(running(true)).await;
-    let bytes = good(NEWER);
-    let mut ws = connect(addr).await;
-    for _ in 0..2 {
-        assert_eq!(
-            begin_and_status(&mut ws, begin(NEWER, &bytes)).await,
-            UpdateStatus::Go
-        );
-        assert_eq!(setup.temp_files().len(), 1);
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_app_without_the_feature_is_refused() {
-    let (addr, _hub, setup) = start(running(true)).await;
-    let (mut ws, features) = connect_with_features(addr, TOKEN, &["projects"]).await;
-    assert!(features.iter().any(|f| f == FEATURE_UPDATE));
-    let bytes = good(NEWER);
-    send(&mut ws, begin(NEWER, &bytes)).await;
-    loop {
-        match next(&mut ws, TIMEOUT).await {
-            Next::Msg(ServerMsg::Error { message, .. }) => {
-                assert!(message.contains("update it"), "{message}");
-                break;
-            }
-            Next::Msg(ServerMsg::Update { status }) => panic!("sent an update status: {status:?}"),
-            Next::Msg(_) => {}
-            other => panic!("expected an error, got {other:?}"),
-        }
-    }
-    send(
-        &mut ws,
+    for msg in [
+        begin(NEWER, &bytes),
         ClientMsg::UpdatePiece {
             offset: 0,
             data: vec![1],
         },
-    )
-    .await;
-    assert!(matches!(
-        next(&mut ws, TIMEOUT).await,
-        Next::Msg(ServerMsg::Error { .. })
-    ));
+    ] {
+        send(&mut ws, msg).await;
+        let reply = common::recv_until(
+            &mut ws,
+            |m| matches!(m, ServerMsg::Error { .. } | ServerMsg::Update { .. }),
+            TIMEOUT,
+        )
+        .await;
+        assert!(matches!(reply, Some(ServerMsg::Error { .. })), "{reply:?}");
+    }
     assert!(setup.temp_files().is_empty());
+}
+
+#[tokio::test]
+async fn development_builds_and_builds_without_keys_never_contact_github() {
+    let (_, hub, _setup) = start(None).await;
+    check_release(&hub, |_, _| panic!("network request")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut cfg, _checked) = config(
+        dir.path().join("vilicus.exe"),
+        running(true),
+        dir.path().join("failed.toml"),
+    );
+    cfg.keys = vilicus_release::Keys::new(vec![]);
+    let (_, hub) = start_hub(cfg).await;
+    check_release(&hub, |_, _| panic!("network request")).unwrap();
+}
+
+#[tokio::test]
+async fn only_a_trusted_newer_release_for_this_machine_can_trigger_a_download() {
+    let (_, hub, setup) = start(running(true)).await;
+    let sha = sha(&good(NEWER));
+    let other = match Arch::current() {
+        Arch::Arm64 => Arch::X64,
+        Arch::X64 => Arch::Arm64,
+    };
+    for text in [
+        "invalid JSON".to_owned(),
+        signing::signed(
+            &signing::key(2),
+            NEWER,
+            &[(WINDOWS, Arch::current(), 1, &sha)],
+        ),
+        signing::signed(&signing::key(1), NEWER, &[(WINDOWS, other, 1, &sha)]),
+        signing::signed(
+            &signing::key(1),
+            NEWER,
+            &[("linux", Arch::current(), 1, &sha)],
+        ),
+        manifest(NEWER, 0, &sha),
+        manifest(NEWER, MAX_SIZE + 1, &sha),
+    ] {
+        check_release(&hub, |name, _| {
+            assert_eq!(name, vilicus_release::FILE_NAME);
+            Ok(text.as_bytes().to_vec())
+        })
+        .unwrap_err();
+    }
+    record_failed(
+        &setup.dir.path().join("failed.toml"),
+        &FailedUpdate {
+            build: NEWER.into(),
+            reason: "rolled back".into(),
+        },
+    )
+    .unwrap();
+    for build in [OLDER, RUNNING, NEWER] {
+        check_release(&hub, |name, _| {
+            assert_eq!(name, vilicus_release::FILE_NAME);
+            Ok(manifest(build, 1, &sha).into_bytes())
+        })
+        .unwrap();
+    }
+    assert!(setup.temp_files().is_empty());
+}
+
+#[tokio::test]
+async fn download_errors_and_corrupt_archives_leave_no_files_and_can_retry() {
+    let (_, hub, setup) = start(running(true)).await;
+    let bytes = good(NEWER);
+    let text = manifest(NEWER, bytes.len() as u64, &sha(&bytes));
+    let mut corrupt = bytes.clone();
+    corrupt[500] ^= 1;
+    for archive in [
+        None,
+        Some(vec![1, 2, 3]),
+        Some(zip("../vilicus.exe", &bytes)),
+        Some(zip("vilicus.exe", &bytes[..500])),
+        Some(zip("vilicus.exe", &corrupt)),
+    ] {
+        check_release(&hub, |name, _| {
+            if name == vilicus_release::FILE_NAME {
+                return Ok(text.as_bytes().to_vec());
+            }
+            archive.clone().ok_or_else(|| anyhow::anyhow!("offline"))
+        })
+        .unwrap_err();
+        assert!(setup.temp_files().is_empty());
+        assert!(!setup.exe().exists());
+    }
+    release(&hub, &bytes).unwrap();
+    let checked = setup.checked.try_recv().unwrap();
+    assert_eq!(checked.build, id(NEWER));
+    assert_eq!(checked.manifest, text);
+    assert_eq!(fs::read(checked.temp).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn a_signed_exe_still_needs_the_expected_build_stamp_and_processor() {
+    let (_, hub, setup) = start(running(false)).await;
+    let other = match Arch::current() {
+        Arch::Arm64 => Arch::X64,
+        Arch::X64 => Arch::Arm64,
+    };
+    for bytes in [
+        good(OLDER),
+        exe_bytes(Arch::current(), &format!("{NEWER}|0")),
+        exe_bytes(other, &format!("{NEWER}|1")),
+        vec![1, 2, 3],
+    ] {
+        release(&hub, &bytes).unwrap_err();
+        assert!(setup.temp_files().is_empty());
+    }
+    assert!(setup.checked.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -949,40 +473,12 @@ async fn handed_over(rx: mpsc::Receiver<Handed>, within: Duration) -> Option<Han
         .unwrap()
 }
 
-/// Sends `bytes` as build `build` on a new connection and expects `Installing`.
-async fn transfer(addr: SocketAddr, build: &str, bytes: &[u8]) -> Ws {
-    let mut ws = connect(addr).await;
-    assert_eq!(
-        begin_and_status(&mut ws, begin(build, bytes)).await,
-        UpdateStatus::Go
-    );
-    let answers = send_pieces(&mut ws, bytes).await;
-    assert_eq!(answers.last(), Some(&UpdateStatus::Installing));
-    ws
-}
-
-/// Until the claim is released, a new offer is told Busy; then it is welcome. Returns the
-/// connection that holds the new offer.
-async fn wait_for_go(addr: SocketAddr, bytes: &[u8]) -> Ws {
-    let mut ws = connect(addr).await;
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        match begin_and_status(&mut ws, begin(NEWER, bytes)).await {
-            UpdateStatus::Go => return ws,
-            UpdateStatus::Busy if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(50)).await
-            }
-            other => panic!("expected go once the claim was released: {other:?}"),
-        }
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn install_waits_for_a_quiet_moment() {
     let dir = tempfile::tempdir().unwrap();
     let quiet = Duration::from_millis(400);
     let (cfg, handed) = install_config(dir.path(), quiet);
-    let (addr, _hub) = start_hub(cfg).await;
+    let (addr, hub) = start_hub(cfg).await;
     // Someone types into a session every 100 ms, from before the file arrives.
     let mut typist = connect(addr).await;
     let session = common::spawn(&mut typist, "").await;
@@ -1004,17 +500,16 @@ async fn install_waits_for_a_quiet_moment() {
         }
     });
     let bytes = good(NEWER);
-    let _ws = transfer(addr, NEWER, &bytes).await;
-    // Installing holds the claim: another sender is told Busy.
-    let mut second = connect(addr).await;
-    assert_eq!(
-        begin_and_status(&mut second, begin(NEWER, &bytes)).await,
-        UpdateStatus::Busy
-    );
+    let installing = tokio::task::spawn_blocking({
+        let hub = hub.clone();
+        let bytes = bytes.clone();
+        move || release(&hub, &bytes)
+    });
     // Typing goes on for 1 s, then stops.
     tokio::time::sleep(Duration::from_secs(1)).await;
     typing.store(false, Ordering::Relaxed);
     let (_typist, last_input) = typer.await.unwrap();
+    installing.await.unwrap().unwrap();
     let h = handed_over(handed, TIMEOUT).await.expect("on_placed");
     assert!(
         h.at >= last_input + quiet,
@@ -1035,23 +530,17 @@ async fn an_installed_file_is_in_place_and_handed_over() {
     let dir = tempfile::tempdir().unwrap();
     let (cfg, handed) = install_config(dir.path(), Duration::from_millis(50));
     let exe = cfg.exe.clone();
-    let (addr, _hub) = start_hub(cfg).await;
+    let (_, hub) = start_hub(cfg).await;
     let bytes = good(NEWER);
-    let _ws = transfer(addr, NEWER, &bytes).await;
+    release(&hub, &bytes).unwrap();
     let h = handed_over(handed, TIMEOUT).await.expect("on_placed");
     assert_eq!(h.build, id(NEWER));
     assert_eq!(h.placed.exe, exe);
     assert_eq!(fs::read(&h.placed.exe).unwrap(), bytes);
     assert_eq!(fs::read(&h.placed.last_good).unwrap(), RUNNING_BYTES);
-    // The signed manifest that came with it is kept next to the exe, for this computer's window.
     let kept = fs::read_to_string(dir.path().join(vilicus_release::FILE_NAME)).unwrap();
-    assert_eq!(
-        Some(kept),
-        manifest(NEWER, bytes.len() as u64, &sha(&bytes))
-    );
+    assert_eq!(kept, manifest(NEWER, bytes.len() as u64, &sha(&bytes)));
     assert!(temp_files(dir.path()).is_empty(), "temp file left");
-    // A hand-over that returns failed: the claim is released.
-    let _again = wait_for_go(addr, &bytes).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1059,11 +548,8 @@ async fn without_a_handle_on_the_exe_nothing_is_installed() {
     let dir = tempfile::tempdir().unwrap();
     let (mut cfg, handed) = install_config(dir.path(), Duration::from_millis(50));
     cfg.own = None;
-    let (addr, _hub) = start_hub(cfg).await;
-    let bytes = good(NEWER);
-    let _ws = transfer(addr, NEWER, &bytes).await;
-    // The file is discarded and the claim released.
-    let _again = wait_for_go(addr, &bytes).await;
+    let (_, hub) = start_hub(cfg).await;
+    check_release(&hub, |_, _| panic!("network request")).unwrap();
     assert!(
         handed_over(handed, Duration::from_millis(200))
             .await
@@ -1073,22 +559,20 @@ async fn without_a_handle_on_the_exe_nothing_is_installed() {
         fs::read(dir.path().join("vilicus.exe")).unwrap(),
         RUNNING_BYTES
     );
-    // Only the new offer's file.
-    assert_eq!(temp_files(dir.path()).len(), 1);
+    assert!(temp_files(dir.path()).is_empty());
     assert!(!dir.path().join(vilicus_release::FILE_NAME).exists());
 }
 
 /// A rollback after a signed install puts the last good exe back; the manifest that came with
-/// the failed build stays next to it but no longer names the file at the exe's path, so a
-/// window doesn't offer the restored exe on its strength.
+/// the failed build stays next to it but no longer names the file at the exe's path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rollback_leaves_a_manifest_that_no_longer_matches_the_exe() {
     let dir = tempfile::tempdir().unwrap();
     let (cfg, handed) = install_config(dir.path(), Duration::from_millis(50));
     let exe = cfg.exe.clone();
-    let (addr, _hub) = start_hub(cfg).await;
+    let (_, hub) = start_hub(cfg).await;
     let bytes = good(NEWER);
-    let _ws = transfer(addr, NEWER, &bytes).await;
+    release(&hub, &bytes).unwrap();
     let h = handed_over(handed, TIMEOUT).await.expect("on_placed");
     let manifest_path = dir.path().join(vilicus_release::FILE_NAME);
     let text = fs::read_to_string(&manifest_path).unwrap();

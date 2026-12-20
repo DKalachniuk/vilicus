@@ -437,7 +437,7 @@ fn background(args: RunArgs, console: bool, start_web: StartWeb) -> anyhow::Resu
     if let Ok(exe) = &exe {
         migrate_old_entry(exe);
     }
-    // Without this exe's path nothing can be installed: no `update` feature then.
+    // Without this exe's path nothing can be installed: skip automatic updates.
     #[cfg(windows)]
     let update = exe.as_ref().ok().map(|exe| update_config(exe));
     #[cfg(unix)]
@@ -536,12 +536,14 @@ fn background(args: RunArgs, console: bool, start_web: StartWeb) -> anyhow::Resu
         if let Err(e) = signal::raise(Signal::Up) {
             log::line(format!("couldn't raise the up signal: {e}"));
         }
-        // Before anything is served, so no transfer of this process is in progress yet.
+        // Remove leftovers before the first release check.
         if let Ok(exe) = &exe
             && let Some(dir) = exe.parent()
         {
             update::clean_dir(dir);
         }
+        #[cfg(windows)]
+        update::start(hub.clone());
         desktop::spawn_monitor(hub.clone());
         // Blocks only until the icon is added.
         if let Ok(exe) = exe {

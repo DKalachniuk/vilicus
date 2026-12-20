@@ -68,7 +68,7 @@ pub struct HubConfig {
     /// Where the sessions' hosts connect and how they start. The default (in-process hosts on
     /// a scratch pipe, no markers) is safe for tests.
     pub hosts: HostsConfig,
-    /// Receiving updates of this exe; `None` announces no `update` feature.
+    /// Build information and automatic release checks for this exe.
     pub update: Option<UpdateConfig>,
     /// The machine network; `None` means no network at all.
     pub network: Option<NetworkConfig>,
@@ -232,8 +232,6 @@ pub struct Hub {
     pub(crate) web_ui: watch::Sender<vilicus_protocol::WebUiStatus>,
     pub(crate) gateway_lookups: crate::web_gateway::GatewayLookups,
     disconnect: broadcast::Sender<()>,
-    /// Set while an update file is being received or installed (see `update::Claim`).
-    pub(crate) update_claimed: AtomicBool,
     /// Orders window keystrokes with the delivery thread's paste/Enter decision and write.
     pub(crate) input_order: Mutex<()>,
     /// When a client last typed into any session.
@@ -374,7 +372,6 @@ impl Hub {
             web_ui: watch::Sender::new(vilicus_protocol::WebUiStatus::Disabled),
             gateway_lookups: Default::default(),
             disconnect: broadcast::channel(1).0,
-            update_claimed: AtomicBool::new(false),
             input_order: Mutex::new(()),
             last_input: Mutex::new(Instant::now()),
             network: Mutex::new(network),

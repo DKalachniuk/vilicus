@@ -15,7 +15,7 @@ use tokio::{
     task::JoinHandle,
 };
 use vilicus_client::{
-    Client, ClientOptions, ConnState, MachineConfig, MachineState, MemberInfo, NetworkKey, Uuid,
+    Client, ConnState, MachineConfig, MachineState, MemberInfo, NetworkKey, Uuid,
 };
 use vilicus_helper::{
     Hub, HubConfig, links,
@@ -277,24 +277,17 @@ pub struct TestClient {
 }
 
 impl TestClient {
-    /// A client for one machine (`Client::new`: it never sends builds).
+    /// A client for one machine.
     pub fn new(name: &str, addr: SocketAddr, token: &str) -> TestClient {
         let wakes = Arc::new(Wakes::default());
         let client = Client::new(vec![machine(name, addr, token)], wake(&wakes));
         TestClient { client, wakes }
     }
 
-    /// A client for `machines` (`Client::new`: it never sends builds).
+    /// A client for `machines`.
     pub fn machines(machines: Vec<MachineConfig>) -> TestClient {
         let wakes = Arc::new(Wakes::default());
         let client = Client::new(machines, wake(&wakes));
-        TestClient { client, wakes }
-    }
-
-    /// A client for `machines` with `options`.
-    pub fn with_options(machines: Vec<MachineConfig>, options: ClientOptions) -> TestClient {
-        let wakes = Arc::new(Wakes::default());
-        let client = Client::new_with(machines, wake(&wakes), options);
         TestClient { client, wakes }
     }
 
@@ -362,14 +355,13 @@ pub fn wait_for(
             let screens: Vec<_> = s.screens.keys().map(|id| (id, rows(&s, *id))).collect();
             panic!(
                 "timed out; conn: {:?}, sessions: {:?}, last_error: {:?}, spawned: {:?}, \
-                 screens: {screens:?}, helper: {:?}, update: {:?}, machine_id: {:?}, via: {:?}, \
+                 screens: {screens:?}, helper: {:?}, machine_id: {:?}, via: {:?}, \
                  join: {:?}, join_requests: {:?}, outcomes: {:?}",
                 s.conn,
                 s.sessions,
                 s.last_error,
                 s.spawned,
                 s.helper,
-                s.update,
                 s.machine_id,
                 s.via,
                 s.join,
