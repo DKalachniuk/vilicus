@@ -972,6 +972,7 @@ async fn run<S: Transport>(
         helper_features.push(FEATURE_CODEX_SESSIONS.to_owned());
         helper_features.push(FEATURE_CODEX_CONTROLLERS.to_owned());
         helper_features.push(vilicus_protocol::FEATURE_REPEATING_TASKS.to_owned());
+        helper_features.push(vilicus_protocol::factory::FEATURE.to_owned());
         helper_features.push(vilicus_protocol::FEATURE_AUTOMATION_ADVICE.to_owned());
         helper_features.push(vilicus_protocol::FEATURE_CONTROLLER_SCHEDULER.to_owned());
         helper_features.push(vilicus_protocol::FEATURE_SCHEDULE_ACTIONS.to_owned());
@@ -2316,6 +2317,10 @@ fn project_automation(
     use vilicus_protocol::automation::AutomationAction;
     let store = hub.controller_store();
     match action {
+        AutomationAction::Factory { action } => {
+            crate::controllers::factory::apply(hub, project, *action, this_computer)?;
+            Ok(ServerMsg::Ok { request })
+        }
         AutomationAction::Read => {
             let (controller, memory) = store.automation_memory(project)?;
             let managed = hub.claude().ok_or("Managed sessions unavailable")?;

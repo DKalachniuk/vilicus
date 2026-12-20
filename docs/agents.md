@@ -162,6 +162,10 @@ tests, then read its findings." Each child gets its own worker identity. Child s
 existing project start allowance and the provider's normal permission settings. The hierarchy
 governs Vilicus MCP calls. Shell commands still run with the session's configured OS permissions.
 
+A worker assigned to a [project automation](controller-scheduler.md#project-automations)
+can submit its watcher result with `complete_scan` or its stage report with `finish_step`.
+The controller host checks the worker identity and current assignment.
+
 ## Diagnose a stale status or missing controller update
 
 Ask your project controller, “Use `read_diagnostics` to find why this worker's last turn did not

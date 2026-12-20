@@ -613,6 +613,12 @@ impl App {
     /// machine.
     fn project_dialogs(&mut self, ctx: &egui::Context, tree: &Tree, machines: &[MachineView]) {
         let Some(client) = &self.client else { return };
+        if let Some(dialog) = &mut self.projects.factory
+            && dialog.show(ctx, machines, client, &mut self.selected)
+        {
+            self.projects.factory = None;
+            terminal::focus(ctx);
+        }
         if let Some(form) = &mut self.projects.form {
             match project_form::show_form(ctx, form, machines) {
                 Some(FormReply::Browse {
@@ -989,6 +995,7 @@ impl SidebarAction {
             Self::Deny(..) => "sidebar.deny",
             Self::Rename(..) => "sidebar.rename",
             Self::ResetNetwork => "sidebar.reset_network",
+            Self::Controller(ControllerAction::Factory { .. }) => "controller.automations",
             Self::Controller(ControllerAction::OpenScheduler(..)) => "controller.open_scheduler",
             Self::Controller(ControllerAction::SuggestAutomations { .. }) => {
                 "controller.suggest_automations"
@@ -1312,6 +1319,9 @@ impl App {
             Some(SidebarAction::Project(ProjectAction::Open(key))) => {
                 self.projects
                     .open_with_controller(key.as_deref(), &tree, &machines, false);
+            }
+            Some(SidebarAction::Controller(ControllerAction::Factory { machine, project })) => {
+                self.projects.factory = Some(crate::factory::Dialog::new(machine, project));
             }
             Some(SidebarAction::Controller(ControllerAction::OpenScheduler(Some(key)))) => {
                 self.projects

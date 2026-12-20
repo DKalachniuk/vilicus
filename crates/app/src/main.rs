@@ -8,6 +8,7 @@ mod controller_form;
 mod downloads;
 #[cfg(target_os = "linux")]
 mod external_terminal;
+mod factory;
 mod feed_view;
 mod header;
 mod minimized;

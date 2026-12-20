@@ -38,6 +38,10 @@ pub enum ControllerAction {
         project: String,
     },
     OpenScheduler(Option<String>),
+    Factory {
+        machine: usize,
+        project: String,
+    },
     /// "Set up…" or "Edit…" of the root controller.
     OpenRoot,
     /// "Turn off": what to send (`turn_off_request`).
@@ -920,6 +924,7 @@ mod tests {
             session: None,
             gave_up: false,
             missed_summary: false,
+            factory: None,
             schedule_status: Default::default(),
             last_summary: None,
         }

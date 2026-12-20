@@ -38,6 +38,27 @@ pub(super) fn tools() -> Vec<Value> {
             &["text"],
         ),
         super::diagnostics_tool(true),
+        tool(
+            "complete_scan",
+            "Only for a Vilicus watcher assignment. Atomically register one page of events in oldest-first order and its checkpoint. On failure pass error instead of advancing the checkpoint. Never include secrets.",
+            json!({
+                "scan":string("Scan UUID from the watcher assignment"),
+                "events":{"type":"array","maxItems":16,"items":{"type":"object","properties":{
+                    "kind":string("Exact requested event type"),"external_id":string("Stable item key including repository or workspace"),"revision":string("Stable revision, commit or occurrence ID"),"title":string("Short description"),"attributes":{"type":"object","additionalProperties":{"type":"string"}}
+                },"required":["kind","external_id","revision","title"],"additionalProperties":false}},
+                "checkpoint":string("Opaque next scan position, up to 512 bytes. Use empty string for full scans."),
+                "error":string("Why the scan failed")
+            }),
+            &["scan"],
+        ),
+        tool(
+            "finish_step",
+            "Only for a Vilicus automation stage. Report success or failure exactly once. The result is handed to the next stage after this session finishes.",
+            json!({
+                "success":{"type":"boolean"},"summary":string("Result, evidence or blocker for the next stage, up to 1500 bytes")
+            }),
+            &["success", "summary"],
+        ),
     ];
     for tool in &mut tools {
         tool["inputSchema"]["additionalProperties"] = json!(false);
@@ -65,6 +86,58 @@ pub(super) async fn call(
         return Err(format!("Worker tool {name} has no argument {key}"));
     }
     match name {
+        "complete_scan" | "finish_step" => {
+            use vilicus_client::{
+                automation::AutomationAction,
+                factory::{Action, Report},
+            };
+            let worker = server.own_session.ok_or("A worker session is required")?;
+            let action = if name == "complete_scan" {
+                let scan = serde_json::from_value(args["scan"].clone())
+                    .map_err(|_| "Supply a valid scan UUID")?;
+                let error = args
+                    .get("error")
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .ok_or("Expected an error string")
+                    })
+                    .transpose()?;
+                let (events, checkpoint) = if error.is_some() {
+                    (vec![], String::new())
+                } else {
+                    (
+                        serde_json::from_value(args["events"].clone())
+                            .map_err(|e| format!("Invalid events: {e}"))?,
+                        args["checkpoint"]
+                            .as_str()
+                            .ok_or("Supply the next checkpoint")?
+                            .to_owned(),
+                    )
+                };
+                Action::CompleteScan {
+                    worker,
+                    scan,
+                    events,
+                    checkpoint,
+                    error,
+                }
+            } else {
+                let report: Report =
+                    serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+                Action::FinishStep { worker, report }
+            };
+            let client = server.view().await;
+            let request = client.project_automation(
+                0,
+                p,
+                AutomationAction::Factory {
+                    action: Box::new(action),
+                },
+            );
+            super::done(server.outcome(&client, 0, request).await?)?;
+            Ok(ToolResult::ok("Recorded"))
+        }
         "read_diagnostics" => {
             super::read_diagnostics(
                 server,

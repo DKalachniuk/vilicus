@@ -7,6 +7,9 @@ pub const REQUEST_LIMIT: usize = 100;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AutomationAction {
+    Factory {
+        action: Box<crate::factory::Action>,
+    },
     Read,
     Suggest,
     Record {

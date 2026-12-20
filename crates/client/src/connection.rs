@@ -638,6 +638,7 @@ fn announced_features() -> Vec<String> {
         vilicus_protocol::FEATURE_CONTROLLER_SCHEDULER,
         vilicus_protocol::FEATURE_SCHEDULE_ACTIONS,
         vilicus_protocol::FEATURE_CRON_SCHEDULES,
+        vilicus_protocol::factory::FEATURE,
         vilicus_protocol::FEATURE_AUTOMATION_ADVICE,
         vilicus_protocol::FEATURE_SESSION_DIAGNOSTICS,
         vilicus_protocol::FEATURE_ACTION_LOG,
@@ -1376,6 +1377,10 @@ impl Link {
                     return;
                 }
                 let required_feature = match &msg {
+                    ClientMsg::ProjectAutomation {
+                        action: vilicus_protocol::automation::AutomationAction::Factory { .. },
+                        ..
+                    } => Some(vilicus_protocol::factory::FEATURE),
                     ClientMsg::ProjectAutomation { .. } => {
                         Some(vilicus_protocol::FEATURE_AUTOMATION_ADVICE)
                     }
@@ -1460,6 +1465,7 @@ impl Link {
     /// message. True if it did.
     fn refuse_without(&self, feature: &str, request: RequestId) -> bool {
         let what = match feature {
+            vilicus_protocol::factory::FEATURE => "project automations",
             vilicus_protocol::FEATURE_AUTOMATION_ADVICE => "automation suggestions",
             vilicus_protocol::FEATURE_ROOT_ONBOARDING => "first-run setup",
             vilicus_protocol::FEATURE_WORKSPACE_RESTORE => "workspace restore",
@@ -2552,6 +2558,7 @@ mod tests {
             session: Some(id(3)),
             gave_up: false,
             missed_summary: false,
+            factory: None,
             schedule_status: Default::default(),
             last_summary: None,
         };

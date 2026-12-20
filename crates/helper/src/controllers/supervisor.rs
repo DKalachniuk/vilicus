@@ -232,7 +232,7 @@ impl Supervisor {
         }
         let settled_at = *self.settled_at.get_or_insert_with(Instant::now);
         let controllers = store.list();
-        let pinned: HashSet<_> = controllers
+        let mut pinned: HashSet<_> = controllers
             .iter()
             .flat_map(|c| c.settings.schedules.iter().flatten())
             .filter_map(|s| match s.target {
@@ -240,6 +240,15 @@ impl Supervisor {
                 _ => None,
             })
             .collect();
+        for board in controllers.iter().filter_map(|c| c.factory.as_ref()) {
+            pinned.extend(
+                board
+                    .sources
+                    .iter()
+                    .filter(|s| s.rule.enabled)
+                    .filter_map(|s| s.watcher),
+            );
+        }
         let now = now_ms();
         for session in hub.sessions() {
             let id = session.id();
@@ -266,6 +275,7 @@ impl Supervisor {
             if c.settings.on {
                 acted |= self.keep(hub, claude, &c, k, &found);
                 super::scheduler::tick(hub, &c);
+                super::factory::tick(hub, &c);
                 continue;
             }
             // Turned off, or moved away (a claim): a note that it keeps ending here is out of
