@@ -25,6 +25,8 @@ pub enum Signal {
     /// A "needs you" notification was clicked: the window shows the feed. Only the window waits
     /// for it.
     ShowFeed,
+    /// Ask the existing Windows release worker to check now.
+    CheckUpdates,
 }
 
 /// The one place a signal is mapped to its event name.
@@ -35,6 +37,7 @@ fn name(prefix: &str, s: Signal) -> String {
         Signal::Quit => "Quit",
         Signal::Up => "Up",
         Signal::ShowFeed => "ShowFeed",
+        Signal::CheckUpdates => "CheckUpdates",
     };
     format!("{prefix}{suffix}")
 }
@@ -122,6 +125,26 @@ mod imp {
         with_event(prefix, s, SetEvent)
     }
 
+    /// Unlike a focus nudge, a request to an older or stopped helper must report failure.
+    pub fn request_check(prefix: &str) -> io::Result<()> {
+        use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW};
+        let wide: Vec<_> = name(prefix, Signal::CheckUpdates)
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: the name is NUL-terminated. Held owns the returned event handle.
+        let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let event = Held(handle);
+        // SAFETY: event is open with modify access until the end of this scope.
+        if unsafe { SetEvent(event.0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// [`reset`](super::reset) under `prefix`.
     pub fn reset_named(prefix: &str, s: Signal) -> io::Result<()> {
         with_event(prefix, s, ResetEvent)
@@ -203,7 +226,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{raise_held_named, raise_named, reset_named};
+pub use imp::{raise_held_named, raise_named, request_check, reset_named};
 
 #[cfg(unix)]
 fn socket_path(prefix: &str, signal: Signal) -> io::Result<std::path::PathBuf> {
@@ -320,6 +343,20 @@ impl Waiter {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_check_needs_a_listener_and_coalesces_pending_requests() {
+        let p = prefix();
+        assert!(request_check(&p).is_err());
+        let worker = Waiter::new_named(&p, &[Signal::CheckUpdates]).unwrap();
+        request_check(&p).unwrap();
+        request_check(&p).unwrap();
+        assert_eq!(
+            worker.wait(Some(Duration::ZERO)),
+            Some(Signal::CheckUpdates)
+        );
+        assert_eq!(worker.wait(Some(Duration::ZERO)), None);
+    }
 
     fn prefix() -> String {
         format!(r"Local\VilicusTest{}", std::process::id())

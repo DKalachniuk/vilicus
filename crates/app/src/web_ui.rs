@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use eframe::egui::{self, Button, Ui};
+use eframe::egui::{self, Ui};
 use vilicus_client::{Client, ConnState};
 use vilicus_protocol::{FEATURE_WEB_UI_STATUS, WebUiStatus};
 
@@ -27,7 +27,11 @@ impl Status {
         }
     }
 
-    fn label(&self) -> &'static str {
+    pub fn running(&self) -> bool {
+        matches!(self, Self::Live(WebUiStatus::Running { .. }))
+    }
+
+    pub fn label(&self) -> &'static str {
         match self {
             Self::Offline => "Background offline",
             Self::Waiting => "Connecting…",
@@ -51,162 +55,142 @@ impl Status {
 }
 
 #[derive(Default)]
-pub(super) struct Dialog {
-    pub open: bool,
+pub(super) struct Controls {
     address: String,
-    message: String,
+    edited: bool,
+    message: Option<Result<&'static str, String>>,
 }
 
-impl Dialog {
-    pub fn button(&mut self, ui: &mut Ui, status: &Status, folded: bool) {
-        let label = format!("Web UI · {}", status.label());
-        let button = Button::new(if folded { "Web" } else { &label }).frame(false);
-        if ui
-            .add(button)
-            .accessible_name(&label)
-            .on_hover_text(&label)
-            .clicked()
-        {
-            self.open = true;
-            self.message.clear();
-            self.address = status
-                .address()
-                .map(|addr| addr.to_string())
-                .or_else(|| {
-                    vilicus_helper::network::local_addresses(7780)
-                        .into_iter()
-                        .next()
-                })
-                .unwrap_or_else(|| "127.0.0.1:7780".into());
-        }
+impl Controls {
+    pub fn badge(&self, ui: &mut Ui, status: &Status) {
+        use crate::theme::{self, color};
+        let tone = color(match status {
+            Status::Live(WebUiStatus::Running { .. }) => theme::RUNNING,
+            Status::Live(WebUiStatus::Disabled) => theme::TEXT_DIM,
+            _ => theme::WARNING,
+        });
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(8, 2))
+            .fill(tone.gamma_multiply(0.13))
+            .corner_radius(10)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(status.label()).size(12.0).color(tone));
+            });
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, status: &Status) {
-        if !self.open {
-            return;
-        }
-        let mut open = true;
-        egui::Window::new("Web UI on this computer")
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.strong(status.label());
-                match status {
-                    Status::OlderHelper => {
-                        ui.label(
-                            "Restart the background process with the updated Vilicus executable.",
-                        );
-                        return;
-                    }
-                    Status::Waiting | Status::Offline => return,
-                    Status::Live(WebUiStatus::Running { listen }) => {
-                        ui.hyperlink(format!("https://{listen}"));
-                        if ui.button("Open pairing card").clicked() {
-                            match vilicus_web::pairing_card(*listen) {
-                                Ok(path) => match url::Url::from_file_path(path) {
-                                    Ok(url) => {
-                                        ctx.open_url(egui::OpenUrl::new_tab(url.to_string()))
-                                    }
-                                    Err(()) => {
-                                        self.message =
-                                            "Could not open the pairing card path.".into()
-                                    }
-                                },
-                                Err(e) => self.message = e.to_string(),
-                            }
+    pub fn show(&mut self, ui: &mut Ui, status: &Status) {
+        use crate::settings::{button, hint};
+        match status {
+            Status::OlderHelper => {
+                hint(
+                    ui,
+                    "Restart the background process with the updated Vilicus executable.",
+                );
+                return;
+            }
+            Status::Waiting | Status::Offline => {
+                hint(
+                    ui,
+                    "Connect to the local background process to manage phone access.",
+                );
+                return;
+            }
+            Status::Live(WebUiStatus::Running { listen }) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.hyperlink(format!("https://{listen}"));
+                    if ui.add(button("Open pairing card", false)).clicked() {
+                        match vilicus_web::pairing_card(*listen) {
+                            Ok(path) => match url::Url::from_file_path(path) {
+                                Ok(url) => {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url.to_string()))
+                                }
+                                Err(()) => {
+                                    self.message =
+                                        Some(Err("Could not open the pairing card path.".into()))
+                                }
+                            },
+                            Err(e) => self.message = Some(Err(e.to_string())),
                         }
                     }
-                    Status::Live(WebUiStatus::Failed { message, .. }) => {
-                        ui.colored_label(crate::sidebar::ERROR, message);
-                    }
-                    _ => {}
-                }
-                ui.separator();
-                ui.label("LAN or VPN address and port");
-                ui.text_edit_singleline(&mut self.address);
-                let enabled = !matches!(status, Status::Live(WebUiStatus::Disabled));
-                ui.horizontal(|ui| {
-                    let changed =
-                        self.address.trim().parse::<SocketAddr>().ok() != status.address();
-                    if ui
-                        .add_enabled(
-                            !enabled || changed,
-                            Button::new(if enabled { "Apply address" } else { "Enable" }),
-                        )
-                        .clicked()
-                    {
-                        self.message = match vilicus_web::configure(Some(&self.address)) {
-                            Ok(()) => "Address saved.".into(),
-                            Err(e) => format!("{e:#}"),
-                        };
-                    }
-                    if enabled && ui.button("Disable").clicked() {
-                        self.message = match vilicus_web::configure(None) {
-                            Ok(()) => "Disable requested.".into(),
-                            Err(e) => format!("{e:#}"),
-                        };
-                    }
                 });
-                if !self.message.is_empty() {
-                    ui.label(&self.message);
-                }
-            });
-        self.open = open;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sidebar_opens_live_gateway_controls() {
-        let ctx = egui::Context::default();
-        let mut dialog = Dialog::default();
-        let status = Status::Live(WebUiStatus::Running {
-            listen: "127.0.0.1:7780".parse().unwrap(),
-        });
-        let mut frame = |events| {
-            let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(800.0, 600.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(raw, |ui| {
-                dialog.button(ui, &status, false);
-                dialog.show(ui.ctx(), &status);
-            });
-            let shapes = std::mem::take(&mut out.shapes);
-            out.drop_without_applying_deltas();
-            shapes
-                .into_iter()
-                .filter_map(|s| match s.shape {
-                    egui::Shape::Text(t) => {
-                        Some((t.galley.job.text.clone(), t.visual_bounding_rect().center()))
-                    }
-                    _ => None,
-                })
-                .collect::<std::collections::HashMap<_, _>>()
-        };
-        let button = frame(vec![])["Web UI · Running"];
-        for pressed in [true, false] {
-            frame(vec![
-                egui::Event::PointerMoved(button),
-                egui::Event::PointerButton {
-                    pos: button,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
+            }
+            Status::Live(WebUiStatus::Failed { message, .. }) => {
+                ui.colored_label(crate::sidebar::ERROR, message);
+            }
+            _ => {}
         }
-        let controls = frame(vec![]);
-        for label in ["https://127.0.0.1:7780", "Open pairing card", "Disable"] {
-            assert!(controls.contains_key(label), "missing {label}");
+        // Follow a gateway address change until the user starts editing.
+        if self.edited
+            && status
+                .address()
+                .is_some_and(|address| Some(address) == self.address.trim().parse().ok())
+        {
+            self.edited = false;
+        }
+        if !self.edited {
+            if let Some(addr) = status.address() {
+                self.address = addr.to_string();
+            } else if self.address.is_empty() {
+                self.address = vilicus_helper::network::local_addresses(7780)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "127.0.0.1:7780".into());
+            }
+        }
+        hint(
+            ui,
+            "Use this computer’s LAN or VPN address and port for phone access.",
+        );
+        let enabled = !matches!(status, Status::Live(WebUiStatus::Disabled));
+        ui.horizontal_wrapped(|ui| {
+            let room = ui.available_width();
+            let space = room - if enabled { 194.0 } else { 83.0 };
+            let width = if space >= 150.0 { space } else { room - 20.0 };
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.address)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(width)
+                        .margin(egui::Margin::symmetric(8, 7)),
+                )
+                .accessible_name("LAN or VPN address and port")
+                .changed()
+            {
+                self.edited = true;
+                self.message = None;
+            }
+            let changed = self.address.trim().parse::<SocketAddr>().ok() != status.address();
+            if ui
+                .add_enabled(
+                    !enabled || changed,
+                    button(
+                        if enabled { "Apply address" } else { "Enable" },
+                        !enabled || changed,
+                    ),
+                )
+                .clicked()
+            {
+                self.message = Some(
+                    vilicus_web::configure(Some(&self.address))
+                        .map(|()| "Address saved.")
+                        .map_err(|e| format!("{e:#}")),
+                );
+            }
+            if enabled && ui.add(button("Disable", false)).clicked() {
+                self.message = Some(
+                    vilicus_web::configure(None)
+                        .map(|()| "Disable requested.")
+                        .map_err(|e| format!("{e:#}")),
+                );
+            }
+        });
+        if let Some(message) = &self.message {
+            match message {
+                Ok(note) => hint(ui, note),
+                Err(e) => {
+                    ui.colored_label(crate::sidebar::ERROR, e);
+                }
+            }
         }
     }
 }

@@ -163,8 +163,14 @@ pub fn record_choice(marker_key: &str) -> io::Result<()> {
 }
 
 /// Whether the logon entry exists.
+#[cfg(windows)]
 pub fn is_installed() -> io::Result<bool> {
     Ok(read(RUN_KEY, VALUE)?.is_some())
+}
+
+#[cfg(unix)]
+pub fn is_installed() -> io::Result<bool> {
+    autostart_file().try_exists()
 }
 
 /// Writes the logon entry for `exe` (the plain [`run_command`]), removes the one of the former

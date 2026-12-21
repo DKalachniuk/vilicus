@@ -16,6 +16,7 @@ mod onboarding;
 mod performance;
 mod privacy;
 mod project_form;
+mod settings;
 mod sidebar;
 mod switching;
 mod terminal;

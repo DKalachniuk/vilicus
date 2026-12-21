@@ -1,5 +1,10 @@
 # Installation and desktop setup
 
+Open **Settings** at the bottom of the sidebar, or use the gear on the folded rail.
+Settings apply to this computer. You can start Vilicus in the background at login,
+hide project names in the app and notifications, set up [phone access](web-ui.md)
+and [check for updates](#updates). Hiding names leaves terminal output visible.
+
 ## Linux desktop
 
 Build from this checkout with a current Rust toolchain, a C compiler and the system
@@ -11,7 +16,7 @@ cargo build --locked --release -p vilicus
 ```
 
 The window starts the background process automatically. To start it at desktop login,
-put the executable at its permanent path and run `vilicus install`.
+put the executable at its permanent path and turn on **Settings → Start at login** or run `vilicus install`.
 `vilicus uninstall` removes the login entry. For a foreground helper, use `vilicus background`
 and stop it with Ctrl+C. When the background process stops, its PTY sessions stay running
 and reconnect when it starts again. The helper log is at
@@ -71,8 +76,8 @@ closes, and also after Quit (each in its own host process).
    starts the background part. A tray icon appears; closing the window leaves it running.
    The welcome window offers the AI CLIs it finds on this computer. Choose one to start
    your root controller and get help creating your first project.
-   Remove the logon entry with the tray's **Start at logon** (or `vilicus uninstall`); it is not
-   added again later: Vilicus remembers that the choice was made (the value `LogonChoice` in
+   Turn off **Settings → Start at login** to remove the logon entry. The tray's **Start at logon**
+   and `vilicus uninstall` also work. Vilicus remembers your choice (the value `LogonChoice` in
    `HKCU\Software\Vilicus`). Sessions keep running after Quit, so to remove Vilicus use
    **End all sessions…** first (the hosts lock the exe until then).
 3. **Firewall.** The first time the background part listens, Windows asks whether to allow it
@@ -194,6 +199,12 @@ members are encrypted by Vilicus with the network key; token logins (from this c
 machines outside the network) are not, so rely on the VPN for those and keep tokens secret.
 
 ## Updates
+
+Choose **Settings → Check for updates** to verify the latest signed GitHub release manifest
+and compare its build ID with the running window. On Windows, **Install update** asks
+the background process to check again and apply an eligible update. Click **Restart**
+when the update is ready. On Linux, use **GitHub Releases** to download the new version.
+Development builds without an ID can look up the latest release and need a manual install.
 
 On Windows, each background part checks the [latest stable GitHub Release](https://github.com/drussilla/vilicus/releases/latest)
 at startup and every six hours. It can update while the window is closed and the other machines

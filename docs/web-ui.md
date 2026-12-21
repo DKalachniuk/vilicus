@@ -5,7 +5,7 @@ browser assets are built into the desktop executable. To build it from source, r
 `cargo build --locked --release -p vilicus` (on Windows, first run `. .\scripts\dev-env.ps1`
 in PowerShell).
 
-1. Click **Web UI** at the bottom of the main window's sidebar (**Web** on the folded rail).
+1. Open **Settings** at the bottom of the sidebar (the gear on the folded rail). Find **Web UI**.
 2. Check the suggested LAN or VPN address and port, then click **Enable**.
 3. When the status shows **Running**, click **Open pairing card**. Connect your phone to the
    same LAN or your VPN and scan the QR code. On first connection, compare the certificate
