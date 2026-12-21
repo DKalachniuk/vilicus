@@ -1,17 +1,10 @@
-//! Updating this helper's own exe: receiving a file and checking it, installing it at a quiet
-//! moment, the list of builds that failed here, and the clean-up of leftovers.
-//!
-//! One transfer at a time per helper: the hub owns a single claim (see `Claim`), taken from
-//! `go` until the transfer is discarded (also when its sender sends no update message for
-//! [`UpdateConfig::transfer_idle`]). Once a file is checked the claim stays held while the
-//! helper installs it: `install` waits until no session has had input for
-//! [`UpdateConfig::quiet`], puts the file in place ([`put_in_place`]) and hands over
-//! ([`UpdateConfig::on_placed`]: in production the watcher starts and this process exits). The
-//! claim is released when nothing was put in place, or when the hand-over returns (it failed).
+//! On Windows one background thread checks GitHub Releases and installs verified builds.
+//! The thread waits for a quiet moment before handing over to the existing watcher.
+//! No window, machine connection or GitHub credentials are required.
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Cursor, Read},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -21,30 +14,23 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use vilicus_build::{Arch, Build, BuildId};
-use vilicus_protocol::{FailedUpdate, UPDATE_MAX_SIZE, UPDATE_PIECE, UpdateStatus};
+use vilicus_protocol::{FailedUpdate, UPDATE_MAX_SIZE};
 use vilicus_release::{Keys, Manifest, WINDOWS};
 
 use crate::{config::write_atomic, hub::Hub, log};
 
-/// The raw bytes in one `update_piece` (the senders' size, [`UPDATE_PIECE`]; the helper takes
-/// any piece that fits the message limit).
-pub const PIECE: usize = UPDATE_PIECE;
 /// The largest file the helper accepts: 200 MiB ([`UPDATE_MAX_SIZE`]).
 pub const MAX_SIZE: u64 = UPDATE_MAX_SIZE;
 /// A checked file is put in place once no session has had input for this long.
 pub const QUIET: Duration = Duration::from_secs(30);
-/// A transfer whose sender sends nothing for this long is discarded: a sender that vanished
-/// (sleep, a VPN gone) would otherwise hold the helper's one transfer until the connection is
-/// written to.
-pub const TRANSFER_IDLE: Duration = Duration::from_secs(60);
 
 /// The hand-over after a file is in place: given the hub, what was moved and the new build.
 pub type OnPlaced = Arc<dyn Fn(&Hub, Placed, BuildId) + Send + Sync>;
 
-/// What a helper needs to take part in updates. `HubConfig::update` is `None` by default: no
-/// feature is announced.
+/// The helper's own installation, trusted keys and watcher hand-over.
 pub struct UpdateConfig {
     /// The path the logon entry starts. The received file goes into the same folder.
     pub exe: PathBuf,
@@ -63,12 +49,9 @@ pub struct UpdateConfig {
     pub on_checked: Option<Arc<dyn Fn(Checked) + Send + Sync>>,
     /// How long no session may have had input before a checked file is put in place.
     pub quiet: Duration,
-    /// How long a connection with a transfer in progress may send nothing before the transfer
-    /// is discarded ([`TRANSFER_IDLE`]).
-    pub transfer_idle: Duration,
     /// Called once a checked file is in place. In production it starts the watcher and ends
-    /// the process; when it returns, the hand-over failed and the claim is released. `None`:
-    /// the file stays in place for the next start and the claim stays held.
+    /// the process. A return means hand-over failed. With no callback the file
+    /// stays in place for the next start.
     pub on_placed: Option<OnPlaced>,
 }
 
@@ -83,7 +66,6 @@ impl UpdateConfig {
             failed_file,
             on_checked: None,
             quiet: QUIET,
-            transfer_idle: TRANSFER_IDLE,
             on_placed: None,
         }
     }
@@ -110,84 +92,148 @@ pub struct Placed {
     pub moved_aside: Vec<(PathBuf, PathBuf)>,
 }
 
-/// The helper's single "receiving or installing" claim. Releases itself when dropped, unless
-/// kept.
-pub(crate) struct Claim {
-    hub: Arc<Hub>,
-    kept: bool,
-}
-
-impl Claim {
-    /// `None` while another claim is held.
-    pub(crate) fn take(hub: &Arc<Hub>) -> Option<Claim> {
-        hub.update_claimed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Claim {
-                hub: hub.clone(),
-                kept: false,
-            })
+/// Start only in the real background process, after start-up cleanup. One worker
+/// serializes downloading, checking and waiting for idle, even across slow downloads.
+#[cfg(windows)]
+pub(crate) fn start(hub: Arc<Hub>) {
+    if !hub
+        .update_config()
+        .is_some_and(|cfg| cfg.own.is_some() && cfg.build.is_some() && !cfg.keys.is_empty())
+    {
+        return;
     }
-
-    /// Never released: the helper is installing.
-    fn keep(mut self) {
-        self.kept = true;
-    }
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        if !self.kept {
-            self.hub.update_claimed.store(false, Ordering::Release);
-        }
+    let started = thread::Builder::new()
+        .name("release-check".into())
+        .spawn(move || {
+            loop {
+                if let Err(e) = check_release(&hub, download) {
+                    log::line(format!("update: GitHub release check failed: {e:#}"));
+                }
+                thread::sleep(Duration::from_secs(6 * 60 * 60));
+            }
+        });
+    if let Err(e) = started {
+        log::line(format!("update: couldn't start release checks: {e}"));
     }
 }
 
-/// One connection's transfer in progress. Dropping it deletes the temp file and releases the
-/// claim.
-pub(crate) struct Transfer {
-    build: BuildId,
+/// GitHub resolves this path to the latest published stable release. Asset names are
+/// fixed or derived from the verified build id and our own architecture. If a release
+/// changes during a download, a missing or mismatched asset fails the check.
+#[cfg(windows)]
+fn download(name: &str, limit: u64) -> anyhow::Result<Vec<u8>> {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    const LATEST: &str = "https://github.com/drussilla/vilicus/releases/latest/download";
+    let agent = ureq::Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .https_only(true)
+        .max_redirects(5)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(300)))
+        .user_agent("Vilicus")
+        .build()
+        .new_agent();
+    let mut response = agent.get(format!("{LATEST}/{name}")).call()?;
+    ensure!(response.status() == 200, "unexpected response for {name}");
+    Ok(response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()?)
+}
+
+/// One blocking check. Fetch the small signed manifest first. Only the matching
+/// Windows archive for a wanted build is requested. Tests supply in-memory assets.
+pub fn check_release(
+    hub: &Hub,
+    mut fetch: impl FnMut(&str, u64) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<()> {
+    let Some(cfg) = hub.update_config() else {
+        return Ok(());
+    };
+    let Some(running) = &cfg.build else {
+        return Ok(());
+    };
+    if cfg.keys.is_empty() || (cfg.own.is_none() && cfg.on_checked.is_none()) {
+        return Ok(());
+    }
+
+    let text = String::from_utf8(
+        fetch(
+            vilicus_release::FILE_NAME,
+            vilicus_release::MAX_ENVELOPE as u64,
+        )
+        .context("downloading the release manifest")?,
+    )?;
+    let manifest = vilicus_release::verify(&text, &cfg.keys)
+        .map_err(anyhow::Error::msg)?
+        .manifest;
+    let build = BuildId::parse(&manifest.build).context("invalid release build id")?;
+    if unwanted(cfg, &running.id, &build).is_some() {
+        return Ok(());
+    }
+    let entry = manifest
+        .entry(WINDOWS, cfg.arch)
+        .context("no release for this processor")?;
+    ensure!(
+        entry.name == "vilicus.exe" && (1..=MAX_SIZE).contains(&entry.size),
+        "invalid Windows release file"
+    );
+    let name = format!(
+        "vilicus-{}-windows-{}.zip",
+        build.as_str(),
+        cfg.arch.as_str()
+    );
+    log::line(format!("update: downloading {name}"));
+    let archive = fetch(&name, MAX_SIZE).with_context(|| format!("downloading {name}"))?;
+    let temp = stage(cfg, &manifest, entry.size, archive)?;
+    let checked = Checked {
+        build,
+        temp,
+        manifest: text,
+    };
+    log::line(format!("update: build {} checked", checked.build.short()));
+    if let Some(hook) = &cfg.on_checked {
+        hook(checked);
+    } else {
+        install(hub, checked);
+    }
+    Ok(())
+}
+
+/// Never extract paths from an archive. Copy only the expected root file, with
+/// a hard output limit even if the ZIP's own size fields are false.
+fn stage(
+    cfg: &UpdateConfig,
+    manifest: &Manifest,
     size: u64,
-    sha256: String,
-    /// The release manifest whose signature was checked at `begin`, and its text.
-    manifest: Manifest,
-    manifest_text: String,
-    written: u64,
-    file: Option<File>,
-    path: PathBuf,
-    claim: Option<Claim>,
-    /// Set once the file is checked: it is kept.
-    done: bool,
-}
-
-impl Transfer {
-    /// The build being received.
-    pub(crate) fn build(&self) -> &BuildId {
-        &self.build
+    archive: Vec<u8>,
+) -> anyhow::Result<PathBuf> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(archive))?;
+    let exe = zip.by_name("vilicus.exe")?;
+    ensure!(
+        exe.is_file() && exe.size() == size,
+        "unexpected executable in release archive"
+    );
+    let (mut file, path) =
+        create_temp(&cfg.exe).context("writing next to the running executable")?;
+    let result = (|| -> anyhow::Result<()> {
+        let written = io::copy(&mut exe.take(size + 1), &mut file)?;
+        ensure!(written == size, "wrong executable length");
+        file.sync_all()?;
+        drop(file);
+        check(cfg, &path, manifest)
+    })();
+    if let Err(e) = result {
+        remove_temp(&path);
+        return Err(e);
     }
-}
-
-impl Drop for Transfer {
-    fn drop(&mut self) {
-        // Closed first: Windows can't delete an open file.
-        self.file = None;
-        if !self.done {
-            remove_temp(&self.path);
-            log::line(format!("update: build {} discarded", self.build.short()));
-        }
-    }
-}
-
-fn refused(reason: impl Into<String>) -> UpdateStatus {
-    UpdateStatus::Refused {
-        reason: reason.into(),
-    }
-}
-
-fn broken(reason: impl Into<String>) -> UpdateStatus {
-    UpdateStatus::Broken {
-        reason: reason.into(),
-    }
+    Ok(path)
 }
 
 /// Why `id` is not wanted here (not newer than the running build, or failed before), if so.
@@ -204,79 +250,6 @@ fn unwanted(cfg: &UpdateConfig, running: &BuildId, id: &BuildId) -> Option<Strin
         .into_iter()
         .find(|f| f.build == id.as_str())
         .map(|f| format!("build {} failed here before: {}", id.short(), f.reason))
-}
-
-/// The manifest in an offer, once its signature by one of `cfg.keys` checked out and it names
-/// exactly the offered file for this machine. Says why not.
-fn signed_manifest(
-    cfg: &UpdateConfig,
-    manifest: Option<&str>,
-    build: &str,
-    size: u64,
-    sha256: &str,
-) -> Result<Manifest, String> {
-    let text = manifest.ok_or(
-        "the offer carries no signed release manifest (the sending window's build is too old \
-         to send one)",
-    )?;
-    let verified = vilicus_release::verify(text, &cfg.keys)?;
-    verified
-        .manifest
-        .covers(build, WINDOWS, cfg.arch, size, sha256)?;
-    Ok(verified.manifest)
-}
-
-/// Starts a transfer: the temp file exists and the claim is held, or the status says why not
-/// (`Refused` or `Busy`). The offer must carry a release manifest signed by a publisher key this
-/// build trusts that names exactly this file. Blocking (creates a file, reads the failed list).
-pub(crate) fn begin(
-    hub: &Arc<Hub>,
-    build: &str,
-    size: u64,
-    sha256: &str,
-    manifest: Option<&str>,
-) -> Result<Transfer, UpdateStatus> {
-    let Some(cfg) = hub.update_config() else {
-        return Err(refused("this helper doesn't take updates"));
-    };
-    let Some(running) = cfg.build.as_ref() else {
-        return Err(refused("this machine runs a development build"));
-    };
-    let Some(id) = BuildId::parse(build) else {
-        return Err(refused(format!("\"{build}\" is not a build id")));
-    };
-    if let Some(why) = unwanted(cfg, &running.id, &id) {
-        return Err(refused(why));
-    }
-    if size == 0 || size > MAX_SIZE {
-        return Err(refused(format!(
-            "a file of {size} bytes is not acceptable (1 to {MAX_SIZE})"
-        )));
-    }
-    let signed = signed_manifest(cfg, manifest, build, size, sha256).map_err(refused)?;
-    let Some(claim) = Claim::take(hub) else {
-        return Err(UpdateStatus::Busy);
-    };
-    // The claim is released again if the file can't be made.
-    let (file, path) = create_temp(&cfg.exe)
-        .map_err(|e| refused(format!("can't write next to {}: {e}", cfg.exe.display())))?;
-    log::line(format!(
-        "update: receiving build {} ({size} bytes) into {}",
-        id.short(),
-        path.display()
-    ));
-    Ok(Transfer {
-        build: id,
-        size,
-        sha256: sha256.to_owned(),
-        manifest: signed,
-        manifest_text: manifest.unwrap_or_default().to_owned(),
-        written: 0,
-        file: Some(file),
-        path,
-        claim: Some(claim),
-        done: false,
-    })
 }
 
 /// A new `vilicus-update-<pid>-<n>.tmp` name next to `exe`, not yet used by this process
@@ -300,97 +273,6 @@ fn create_temp(exe: &Path) -> io::Result<(File, PathBuf)> {
     }
 }
 
-/// Takes the next piece. A fault, or a failed check after the last byte, discards the
-/// transfer (`*transfer` becomes `None`) and answers `Broken`; the last good piece answers
-/// `Installing` after the file is checked and the install has started on its own thread
-/// (unless `on_checked` takes the file). Blocking (writes, hashes and reads the file).
-pub(crate) fn piece(
-    hub: &Arc<Hub>,
-    transfer: &mut Option<Transfer>,
-    offset: u64,
-    data: &[u8],
-) -> UpdateStatus {
-    let Some(mut t) = transfer.take() else {
-        return broken("no update was begun on this connection");
-    };
-    if offset != t.written {
-        return broken(format!(
-            "expected the piece at offset {}, got {offset}",
-            t.written
-        ));
-    }
-    if data.len() as u64 > t.size - t.written {
-        return broken(format!(
-            "the piece goes past the announced {} bytes",
-            t.size
-        ));
-    }
-    let wrote = t
-        .file
-        .as_mut()
-        .expect("the file is open until the transfer is checked")
-        .write_all(data);
-    if let Err(e) = wrote {
-        return broken(format!("can't write the update file: {e}"));
-    }
-    t.written += data.len() as u64;
-    if t.written < t.size {
-        let next = t.written;
-        *transfer = Some(t);
-        return UpdateStatus::Ack { next };
-    }
-    // The last byte: on disk before it can be renamed to the name the logon entry starts (a
-    // power loss right after the install must not leave a zero-filled exe there), then closed
-    // before it is read back.
-    let synced = t
-        .file
-        .as_ref()
-        .expect("the file is open until the transfer is checked")
-        .sync_all();
-    if let Err(e) = synced {
-        return broken(format!("can't write the update file: {e}"));
-    }
-    t.file = None;
-    if let Err(why) = check(hub, &t) {
-        log::line(format!(
-            "update: build {} failed its checks: {why}",
-            t.build.short()
-        ));
-        return broken(why);
-    }
-    let checked = Checked {
-        build: t.build.clone(),
-        temp: t.path.clone(),
-        manifest: t.manifest_text.clone(),
-    };
-    t.done = true;
-    let claim = t
-        .claim
-        .take()
-        .expect("a transfer holds the claim until its file is checked");
-    log::line(format!("update: build {} checked", checked.build.short()));
-    if let Some(hook) = hub.update_config().and_then(|c| c.on_checked.as_ref()) {
-        claim.keep();
-        hook(checked);
-        return UpdateStatus::Installing;
-    }
-    let temp = checked.temp.clone();
-    let started = {
-        let hub = hub.clone();
-        thread::Builder::new()
-            .name("update-install".into())
-            .spawn(move || install(&hub, checked, claim))
-    };
-    match started {
-        Ok(_) => UpdateStatus::Installing,
-        // The claim went with the thread's closure.
-        Err(e) => {
-            remove_temp(&temp);
-            broken(format!("can't start installing: {e}"))
-        }
-    }
-}
-
 /// Deletes a checked file that won't be installed; a failure is logged (`clean_dir` tries
 /// again at the next start).
 fn remove_temp(temp: &Path) {
@@ -401,9 +283,8 @@ fn remove_temp(temp: &Path) {
     }
 }
 
-/// The install step, on its own thread, holding the claim: waits for a quiet moment, puts the
-/// file in place and hands over (see the module docs).
-fn install(hub: &Hub, checked: Checked, claim: Claim) {
+/// Waits for a quiet moment, puts the file in place and hands over.
+fn install(hub: &Hub, checked: Checked) {
     let Some(cfg) = hub.update_config() else {
         return;
     };
@@ -437,20 +318,16 @@ fn install(hub: &Hub, checked: Checked, claim: Claim) {
     ));
     write_manifest(&cfg.exe, &checked.manifest);
     match &cfg.on_placed {
-        // Returns only when the hand-over failed: the claim is released.
         Some(hand_over) => hand_over(hub, placed, checked.build),
         None => {
             log::line(format!("update: build {short} runs from the next start"));
-            claim.keep();
         }
     }
 }
 
 /// Writes the signed release manifest of the build now at `exe` next to it
-/// ([`vilicus_release::FILE_NAME`]), so this computer's window can pass the build on. A failure
-/// is logged: the build still runs, it just isn't offered from here. After a rollback the file
-/// names the failed build; windows only offer a file whose hash the manifest names, so it is
-/// ignored until the next install replaces it.
+/// ([`vilicus_release::FILE_NAME`]). A rollback may leave a stale copy, so the
+/// next check always fetches and verifies the release manifest afresh.
 pub fn write_manifest(exe: &Path, manifest: &str) {
     let path = exe.with_file_name(vilicus_release::FILE_NAME);
     if let Err(e) = write_atomic(&path, manifest) {
@@ -656,54 +533,27 @@ pub(crate) fn file_stamp() -> String {
 }
 
 /// The checks after the last byte: size, SHA-256, and what the file says about itself.
-fn check(hub: &Hub, t: &Transfer) -> Result<(), String> {
-    let cfg = hub
-        .update_config()
-        .ok_or("this helper doesn't take updates")?;
-    let len = fs::metadata(&t.path)
-        .map_err(|e| format!("can't read the update file: {e}"))?
-        .len();
-    if len != t.size {
-        return Err(format!(
-            "the file has {len} bytes, not the announced {}",
-            t.size
-        ));
-    }
-    let sha = vilicus_build::sha256_file(&t.path)
-        .map_err(|e| format!("can't read the update file: {e}"))?;
-    if !sha.eq_ignore_ascii_case(&t.sha256) {
-        return Err("the file's SHA-256 doesn't match the announced one".to_owned());
-    }
-    // Checked against the announced file at `begin`; again here against what arrived.
-    t.manifest
-        .covers(t.build.as_str(), WINDOWS, cfg.arch, len, &sha)?;
-    let info = vilicus_build::read_file(&t.path)
-        .map_err(|e| format!("can't read the update file: {e}"))?;
-    let build = info.build.ok_or("the file carries no build id")?;
-    if build.id != t.build {
-        return Err(format!(
-            "the file is build {}, not the announced {}",
-            build.id.short(),
-            t.build.short()
-        ));
-    }
-    if !build.published {
-        return Err("the file is not a published build".to_owned());
-    }
-    if info.arch != Some(cfg.arch) {
-        return Err(format!(
-            "the file is not for this machine's processor type ({})",
-            cfg.arch.as_str()
-        ));
-    }
+fn check(cfg: &UpdateConfig, path: &Path, manifest: &Manifest) -> anyhow::Result<()> {
+    let len = fs::metadata(path)?.len();
+    let sha = vilicus_build::sha256_file(path)?;
+    let info = vilicus_build::read_file(path)?;
+    let build = info.build.context("the file carries no build id")?;
+    manifest
+        .covers(build.id.as_str(), WINDOWS, cfg.arch, len, &sha)
+        .map_err(anyhow::Error::msg)?;
+    ensure!(build.published, "the file is not a published build");
+    ensure!(
+        info.arch == Some(cfg.arch),
+        "the file is not for this machine's processor type"
+    );
     let running = cfg
         .build
         .as_ref()
-        .ok_or("this machine runs a development build")?;
-    match unwanted(cfg, &running.id, &build.id) {
-        Some(why) => Err(why),
-        None => Ok(()),
+        .context("this machine runs a development build")?;
+    if let Some(why) = unwanted(cfg, &running.id, &build.id) {
+        anyhow::bail!(why);
     }
+    Ok(())
 }
 
 /// The build fields of `auth_ok`.
