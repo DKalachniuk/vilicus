@@ -390,7 +390,7 @@ fn direnv_settings(helper_toml: &Path) -> Direnv {
     Direnv {
         program: PathBuf::from(options.direnv.unwrap_or_else(|| "direnv".into())),
         bash: options.direnv_bash,
-        timeout: Duration::from_secs(30),
+        ..Direnv::default()
     }
 }
 

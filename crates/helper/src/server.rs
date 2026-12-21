@@ -2284,8 +2284,13 @@ fn spawn_requested(
             vilicus_protocol::ActionSource::Helper,
             "spawn.complete",
         );
-        let spawn_hub = Arc::clone(&hub);
-        let result = blocking(move || spawn_hub.spawn(req)).await;
+        let result = match hub.start_slot(req.project.as_deref()).await {
+            Ok(_slot) => {
+                let spawn_hub = Arc::clone(&hub);
+                blocking(move || spawn_hub.spawn(req)).await
+            }
+            Err(busy) => Err(busy.into()),
+        };
         timing.finish(if result.is_ok() { "ok" } else { "error" });
         match (result, list_requests) {
             (Ok(session), Some(list_requests)) => {

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, broadcast, oneshot, watch};
 use uuid::Uuid;
 use vilicus_protocol::{
     AgentProvider, Allowance, ClaudeRole, ClaudeSpawn, ClaudeState, ControllerInfo,
@@ -224,6 +224,10 @@ pub struct Hub {
     /// What undoes the direnv environment this helper inherited (none without `DIRENV_DIFF`),
     /// or why it can't be undone. Settled by the first spawn.
     inherited: OnceLock<Result<EnvChanges, String>>,
+    /// Limit concurrent client launches that start Bash and project tools.
+    /// Waiters stay on the async side, outside the blocking thread pool.
+    env_starts: Semaphore,
+    env_waiters: Semaphore,
     /// Wakes the publisher thread, optionally asking it to confirm the refresh.
     changed: mpsc::Sender<Option<oneshot::Sender<()>>>,
     /// The session list as last published.
@@ -366,6 +370,8 @@ impl Hub {
             project_list: watch::Sender::new(projects.list()),
             projects: Mutex::new(projects),
             inherited: OnceLock::new(),
+            env_starts: Semaphore::new(2),
+            env_waiters: Semaphore::new(4),
             changed,
             list: watch::Sender::new(Vec::new()),
             desktop: watch::Sender::new(DesktopState::Unknown),
@@ -1586,6 +1592,35 @@ impl Hub {
         Ok(())
     }
 
+    /// Reserve capacity before dispatching a client request. The project is
+    /// checked again at spawn time, including any edits while waiting.
+    pub(crate) async fn start_slot(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Option<SemaphorePermit<'_>>, Refused> {
+        let Some(name) = project else { return Ok(None) };
+        let name = key(name);
+        if !self
+            .project_list
+            .borrow()
+            .iter()
+            .any(|p| p.direnv && key(&p.name) == name)
+        {
+            return Ok(None);
+        }
+        if let Ok(slot) = self.env_starts.try_acquire() {
+            return Ok(Some(slot));
+        }
+        let busy =
+            || Refused("Other sessions are still starting with direnv. Try again shortly.".into());
+        let _waiting = self.env_waiters.try_acquire().map_err(|_| busy())?;
+        let permit = tokio::time::timeout(Duration::from_secs(10), self.env_starts.acquire())
+            .await
+            .map_err(|_| busy())?
+            .map_err(|_| busy())?;
+        Ok(Some(permit))
+    }
+
     /// Starts a session in a new session host. A start the host reports as failed is an error
     /// with the host's reason; a refusal is a [`Refused`]. A Claude session runs `claude` with
     /// Vilicus's hooks, and its record (`Starting`, the first prompt queued) exists before its
@@ -1797,6 +1832,8 @@ impl Hub {
             log::line(format!("Cannot save session for restore: {e}"));
         }
         // Listed (and published) by the hosts once it runs.
+        let timing =
+            crate::action_log::Action::start(crate::action_log::ActionSource::Helper, "spawn.host");
         let spawned = self.hosts.spawn(
             id,
             StartSpec {
@@ -1810,6 +1847,7 @@ impl Hub {
                 task: start.task,
             },
         );
+        timing.finish(if spawned.is_ok() { "ok" } else { "error" });
         match spawned {
             Ok(session) => {
                 let mut info = session.info();
@@ -2121,8 +2159,17 @@ impl Hub {
             let mut base = base_env();
             apply(&mut base, &env);
             let direnv = &self.cfg.direnv;
-            let loaded = direnv
-                .export(Path::new(&project.folder), &base)
+            let timing = crate::action_log::Action::start(
+                crate::action_log::ActionSource::Helper,
+                "spawn.direnv",
+            );
+            let loaded = direnv.export(Path::new(&project.folder), &base);
+            timing.finish(match &loaded {
+                Ok(_) => "ok",
+                Err(DirenvError::TimedOut(_)) => "timeout",
+                Err(_) => "error",
+            });
+            let loaded = loaded
                 .map_err(|e| e.message(host, &project.name, &project.folder, direnv.timeout))?;
             env.extend(loaded);
         }
@@ -2198,7 +2245,10 @@ fn inherited_state(
         DirenvError::NothingLoaded => "direnv loaded no variables".into(),
         DirenvError::Failed(stderr) => with_stderr("direnv failed".into(), stderr),
         DirenvError::TimedOut(stderr) => with_stderr(
-            format!("direnv took longer than {} s", direnv.timeout.as_secs()),
+            format!(
+                "direnv took longer than {} s",
+                direnv.timeout.min(crate::direnv::REVERT_TIMEOUT).as_secs()
+            ),
             stderr,
         ),
     })
@@ -2381,6 +2431,40 @@ mod tests {
             folder: folder.to_string_lossy().into_owned(),
             direnv,
         }
+    }
+
+    #[test]
+    fn direnv_timeout_covers_a_slow_machine() {
+        assert_eq!(Direnv::default().timeout, Duration::from_secs(90));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_direnv_starts_leave_plain_sessions_free_and_bound_waiters() {
+        let folder = tempfile::tempdir().unwrap();
+        let hub = TestHub::new(unused_direnv());
+        hub.set_project(project("Acme", folder.path(), true), None)
+            .unwrap();
+        hub.set_project(project("Other", folder.path(), false), None)
+            .unwrap();
+        let first = hub.start_slot(Some("acme")).await.unwrap().unwrap();
+        let _second = hub.start_slot(Some("Acme")).await.unwrap().unwrap();
+        let mut waiting = Vec::new();
+        for _ in 0..4 {
+            let mut slot = Box::pin(hub.start_slot(Some("Acme")));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(slot.as_mut().poll(&mut cx).is_pending());
+            waiting.push(slot);
+        }
+        assert!(hub.start_slot(None).await.unwrap().is_none());
+        assert!(hub.start_slot(Some("Other")).await.unwrap().is_none());
+        assert!(hub.start_slot(Some("Acme")).await.is_err());
+        drop(first);
+        let _next = waiting.remove(0).await.unwrap().unwrap();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        for slot in waiting {
+            assert!(slot.await.is_err());
+        }
+        assert_eq!(hub.env_waiters.available_permits(), 4);
     }
 
     #[test]

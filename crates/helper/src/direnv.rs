@@ -4,11 +4,11 @@
 //! Nothing here puts an environment value in an error: values may be secrets.
 
 use std::{
-    collections::HashSet,
-    io::Read,
+    collections::{HashSet, VecDeque},
+    io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -25,6 +25,14 @@ const STDERR_LINES: usize = 5;
 const STDERR_CHARS: usize = 600;
 /// How long to wait for the pipes once direnv is gone: a grandchild may hold them open.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
+/// Keep enough for a large environment, but never queue an unbounded stream of
+/// diagnostics or let a partial export reach a session.
+const MAX_EXPORT: usize = 2 * 1024 * 1024;
+const STDERR_TAIL: usize = 16 * 1024;
+/// A busy machine may take tens of seconds just to launch Bash and the tools
+/// called by the project. This is a deadline, not a delay or an automatic retry.
+pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(90);
+pub const REVERT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// direnv's `export json` output as changes. Empty output gives none; anything but an object of
 /// strings and nulls is an error (that never quotes the output).
@@ -109,7 +117,7 @@ impl Default for Direnv {
         Direnv {
             program: PathBuf::from("direnv"),
             bash: None,
-            timeout: Duration::from_secs(30),
+            timeout: EXPORT_TIMEOUT,
         }
     }
 }
@@ -175,7 +183,7 @@ impl Direnv {
         folder: &Path,
         env: &[(String, String)],
     ) -> Result<EnvChanges, DirenvError> {
-        let stdout = self.run(folder, env)?;
+        let stdout = self.run(folder, env, self.timeout)?;
         if stdout.trim().is_empty() {
             return Err(DirenvError::NoEnvrc);
         }
@@ -196,11 +204,16 @@ impl Direnv {
         );
         #[cfg(unix)]
         let root = "/";
-        let stdout = self.run(Path::new(&root), env)?;
+        let stdout = self.run(Path::new(&root), env, self.timeout.min(REVERT_TIMEOUT))?;
         parse_export(&stdout).map_err(DirenvError::Failed)
     }
 
-    fn run(&self, folder: &Path, env: &[(String, String)]) -> Result<String, DirenvError> {
+    fn run(
+        &self,
+        folder: &Path,
+        env: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<String, DirenvError> {
         let mut cmd = Command::new(&self.program);
         cmd.args(["export", "json"])
             .current_dir(folder)
@@ -229,39 +242,83 @@ impl Direnv {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // kill_tree targets a process group, including Bash and its children.
+            cmd.process_group(0);
+        }
         let mut child = cmd.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => DirenvError::NotInstalled,
             _ => DirenvError::Failed(format!("couldn't start direnv: {}", e.kind())),
         })?;
-        let out = child.stdout.take().map(drain);
-        let err = child.stderr.take().map(drain);
-
+        let stop = |child: &mut std::process::Child| {
+            kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+        let out = child.stdout.take().unwrap();
+        let err = child.stderr.take().unwrap();
+        let output = Arc::new(Mutex::new(Output::default()));
+        // The channel carries no output. It closes when both readers finish.
+        let (tx, rx) = mpsc::channel();
+        if let Err(e) =
+            drain(out, &output, tx.clone(), false).and_then(|_| drain(err, &output, tx, true))
+        {
+            stop(&mut child);
+            return Err(DirenvError::Failed(format!(
+                "couldn't read direnv output: {}",
+                e.kind()
+            )));
+        }
         let start = Instant::now();
+        let mut closed = false;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None) if start.elapsed() < self.timeout => {
-                    thread::sleep(Duration::from_millis(50));
+                Err(e) => {
+                    stop(&mut child);
+                    return Err(DirenvError::Failed(format!(
+                        "couldn't wait for direnv: {}",
+                        e.kind()
+                    )));
                 }
-                _ => {
-                    kill_tree(child.id());
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
+                Ok(None) => {}
+            }
+            if output.lock().unwrap().error.is_some() || start.elapsed() >= timeout {
+                stop(&mut child);
+                break None;
+            }
+            let wait = timeout
+                .saturating_sub(start.elapsed())
+                .min(Duration::from_millis(50));
+            if closed {
+                thread::sleep(wait);
+            } else {
+                closed = matches!(
+                    rx.recv_timeout(wait),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                );
             }
         };
-
-        // Pipes can stay open after direnv is gone (a grandchild holds them): give up on them.
-        let deadline = Instant::now() + PIPE_GRACE;
-        let stdout = out.map(|rx| collect(&rx, deadline)).unwrap_or_default();
-        let stderr = err.map(|rx| collect(&rx, deadline)).unwrap_or_default();
-        let stderr = last_lines(&String::from_utf8_lossy(&stderr));
-        match status {
-            None => Err(DirenvError::TimedOut(stderr)),
-            Some(status) if !status.success() => Err(DirenvError::Failed(stderr)),
-            Some(_) => Ok(String::from_utf8_lossy(&stdout).into_owned()),
+        if !closed {
+            // A grandchild can inherit the pipes and keep them open after direnv exits.
+            let _ = rx.recv_timeout(PIPE_GRACE);
         }
+        let mut output = output.lock().unwrap();
+        if let Some(why) = output.error {
+            return Err(DirenvError::Failed(why.into()));
+        }
+        if status.is_some_and(|s| s.success()) {
+            return String::from_utf8(std::mem::take(&mut output.stdout))
+                .map_err(|_| DirenvError::Failed("direnv output isn't UTF-8".into()));
+        }
+        let stderr = last_lines(&String::from_utf8_lossy(output.stderr.make_contiguous()));
+        Err(if status.is_none() {
+            DirenvError::TimedOut(stderr)
+        } else {
+            DirenvError::Failed(stderr)
+        })
     }
 }
 
@@ -272,27 +329,70 @@ fn is_bookkeeping(name: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"DIRENV_"))
 }
 
-/// Reads `pipe` on its own thread, in chunks, so a full pipe never blocks direnv.
-fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = pipe.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-    rx
+#[derive(Default)]
+struct Output {
+    stdout: Vec<u8>,
+    stderr: VecDeque<u8>,
+    error: Option<&'static str>,
 }
 
-/// Everything the pipe delivers until it closes or `deadline` passes.
-fn collect(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
-    let mut all = Vec::new();
-    while let Ok(chunk) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        all.extend(chunk);
+impl Output {
+    fn append(&mut self, stderr: bool, bytes: &[u8]) -> Result<(), &'static str> {
+        if stderr {
+            let bytes = &bytes[bytes.len().saturating_sub(STDERR_TAIL)..];
+            let discard = (self.stderr.len() + bytes.len()).saturating_sub(STDERR_TAIL);
+            self.stderr.drain(..discard);
+            self.stderr
+                .try_reserve(bytes.len())
+                .map_err(|_| "not enough memory for direnv diagnostics")?;
+            self.stderr.extend(bytes);
+        } else {
+            if bytes.len() > MAX_EXPORT - self.stdout.len() {
+                return Err("direnv export exceeded 2 MiB");
+            }
+            self.stdout
+                .try_reserve(bytes.len())
+                .map_err(|_| "not enough memory for direnv output")?;
+            self.stdout.extend_from_slice(bytes);
+        }
+        Ok(())
     }
-    all
+}
+
+/// Never hold the buffer or its lock across a blocking pipe read. Even if a
+/// grandchild outlives the grace period the caller can free the export immediately.
+fn drain(
+    mut pipe: impl Read + Send + 'static,
+    output: &Arc<Mutex<Output>>,
+    done: mpsc::Sender<()>,
+    stderr: bool,
+) -> io::Result<()> {
+    let output = Arc::downgrade(output);
+    thread::Builder::new()
+        .name("direnv-reader".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let _done = done;
+            let mut buf = [0u8; 8192];
+            loop {
+                let read = pipe.read(&mut buf);
+                let Some(output) = output.upgrade() else {
+                    return;
+                };
+                let mut output = output.lock().unwrap();
+                let error = match read {
+                    Ok(0) => return,
+                    Ok(n) => output.append(stderr, &buf[..n]).err(),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => Some("couldn't read direnv output"),
+                };
+                if let Some(why) = error {
+                    output.error.get_or_insert(why);
+                    return;
+                }
+            }
+        })?;
+    Ok(())
 }
 
 /// The last lines of `text` (line ends trimmed, blank lines dropped), at most
@@ -372,6 +472,40 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
             .collect()
+    }
+
+    #[test]
+    fn noisy_direnv_keeps_only_a_bounded_diagnostic_tail() {
+        let output = Arc::new(Mutex::new(Output::default()));
+        let (tx, rx) = mpsc::channel();
+        let noise = io::repeat(b'x').take(64 * 1024 * 1024);
+        drain(noise.chain(&b"\nlast line\n"[..]), &output, tx, true).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let mut captured = output.lock().unwrap();
+        assert_eq!(captured.stderr.len(), STDERR_TAIL);
+        assert!(
+            captured
+                .stderr
+                .make_contiguous()
+                .ends_with(b"\nlast line\n")
+        );
+        assert!(captured.error.is_none());
+    }
+
+    #[test]
+    fn oversized_export_is_rejected_even_if_its_prefix_is_valid() {
+        let mut output = Output::default();
+        output.append(false, br#"{"A":"secret"}"#).unwrap();
+        output
+            .append(false, &vec![b' '; MAX_EXPORT - output.stdout.len()])
+            .unwrap();
+        assert!(parse_export(std::str::from_utf8(&output.stdout).unwrap()).is_ok());
+        let why = output.append(false, b"secret").unwrap_err();
+        assert_eq!(why, "direnv export exceeded 2 MiB");
+        assert_eq!(output.stdout.len(), MAX_EXPORT);
     }
 
     #[test]

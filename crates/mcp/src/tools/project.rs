@@ -2,7 +2,7 @@
 //! `post` also serve the root controller, for a project it names (or for none).
 
 use serde_json::{Value, json};
-use tokio::time::Instant;
+use tokio::time::{Duration, Instant};
 use vilicus_client::{
     AgentProvider, Allowance, ClaudeRole, ClaudeSpawn, ClaudeState, Client, CodexSpawn, FeedAuthor,
     FeedEntry, FeedKind, FeedSession, MessageFrom, NewEntry, Outcome, Screen, SessionInfo,
@@ -21,6 +21,9 @@ use crate::{ANSWER_WITHIN, Server, late};
 
 /// What `tell_root` answers when no root controller runs.
 const NO_ROOT: &str = "The root controller isn't running";
+/// Queue, inherited and project environments, host launcher, hello and start,
+/// plus time for pipe cleanup and the reply across the network.
+const START_WITHIN: Duration = Duration::from_secs(210);
 /// `read_session` gives at most this many turns, the newest.
 const TURNS_MAX: usize = 50;
 /// `read_session` gives at most this many bytes of text, the newest turns (or the screen's end).
@@ -524,7 +527,20 @@ pub(super) async fn start_session(
             rows,
         ),
     };
-    match server.outcome(&client, m, request).await? {
+    // A cold start can queue, undo the inherited environment, load the
+    // project's own environment and then launch a host. Only this request
+    // needs the longer deadline. Never repeat a possibly successful start.
+    let deadline = Instant::now() + START_WITHIN;
+    let outcome = server
+        .until(deadline, || client.take_outcome(m, request))
+        .await
+        .ok_or_else(|| {
+            format!(
+                "Still waiting for {} to start the session. Check list_sessions before retrying.",
+                all[m].name
+            )
+        })?;
+    match outcome {
         Outcome::Spawned(id) => Ok(ToolResult::json(&json!({"id": id, "machine": all[m].name}))),
         Outcome::Failed(why) => Err(why),
         other => Err(unexpected(&other)),

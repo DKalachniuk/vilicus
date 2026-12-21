@@ -897,6 +897,54 @@ async fn read_session_without_since_reads_the_last_7_days() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_session_waits_past_the_normal_rpc_timeout_for_direnv() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("slow.cmd");
+    std::fs::write(
+        &program,
+        "@echo off\r\nping -n 12 127.0.0.1 >nul\r\necho {\"READY\":\"yes\"}\r\n",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hub = Hub::new(HubConfig {
+        token: TOKEN.into(),
+        hostname: "rog".into(),
+        shell: default_shell(),
+        claude: Some(claude_config(dir.path(), Some(SLEEP))),
+        direnv: vilicus_helper::direnv::Direnv {
+            program,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    hub.set_project(
+        ProjectInfo {
+            name: "Acme".into(),
+            folder: dir.path().to_string_lossy().into_owned(),
+            color: "#7C6CF2".into(),
+            description: String::new(),
+            direnv: true,
+        },
+        None,
+    )
+    .unwrap();
+    let served = hub.clone();
+    let server = tokio::spawn(async move {
+        let _ = vilicus_helper::serve(listener, served).await;
+    });
+    let node = Node { hub, addr, server };
+    let mut mcp = Mcp::acme(&node, None).await;
+    let started = Instant::now();
+    let answer = mcp
+        .json("start_session", json!({"task":"Slow", "prompt":"Check"}))
+        .await;
+    assert!(started.elapsed() > Duration::from_secs(10));
+    assert!(session(&node.hub, as_id(&answer["id"])).is_some());
+    assert_eq!(node.hub.list().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn start_session_starts_a_claude_worker_with_its_prompt_queued() {
     let dir = tempfile::tempdir().unwrap();
     // No command override, to see the command line; the `claude` it names doesn't exist, so

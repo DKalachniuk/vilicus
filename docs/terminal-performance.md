@@ -61,7 +61,11 @@ controls, MCP tool calls and helper requests. Records contain the start time in 
 milliseconds, elapsed microseconds, source, operation, outcome and process ID. The desktop
 also records the frame time of widget interactions. A dispatched request can finish later.
 For session starts, discovery and workspace restoration, look for the helper's `.complete`
-record. MCP tool duration includes waiting for the helper. Web API outcomes are HTTP status
+record. For a session, compare `spawn.complete` with `spawn.direnv` (project environment
+setup, when enabled) and `spawn.host` (launching the host and creating the terminal).
+The total includes any queue wait. A timeout during environment setup has no host
+record. The shell profile and agent can take more time after the terminal exists.
+MCP tool duration includes waiting for the helper. Web API outcomes are HTTP status
 codes. Browser durations are measured on the phone and timestamped by the gateway.
 
 The root controller can call `read_machine_logs` with a connected machine's name. Omit
