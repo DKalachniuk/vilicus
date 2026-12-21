@@ -142,17 +142,20 @@ pub async fn write_frame<W: AsyncWrite + Unpin, M: Serialize>(
     w: &mut W,
     msg: &M,
 ) -> io::Result<()> {
-    let json = serde_json::to_vec(msg).map_err(io::Error::other)?;
-    if json.len() > MAX_FRAME {
+    // Reserve the length prefix up front. A large snapshot needs only one
+    // serialized buffer, even while the pipe writer waits for the helper.
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut frame, msg).map_err(io::Error::other)?;
+    let len = frame.len() - 4;
+    if len > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "message too large for a frame",
         ));
     }
     // One write, so a frame is never torn by another writer's.
-    let mut frame = Vec::with_capacity(4 + json.len());
-    frame.extend_from_slice(&(json.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&json);
+    frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
     w.write_all(&frame).await?;
     w.flush().await
 }
@@ -587,6 +590,18 @@ mod tests {
             serde_json::from_str::<CtlMsg>(r#"{"type":"from_the_future"}"#).unwrap(),
             CtlMsg::Unknown
         );
+    }
+
+    #[tokio::test]
+    async fn output_frame_keeps_its_length_prefix_and_wire_bytes() {
+        let msg = HostMsg::Output {
+            data: b"hi".to_vec(),
+        };
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &msg).await.unwrap();
+        let body = br#"{"type":"output","data":"aGk="}"#;
+        assert_eq!(frame[..4], (body.len() as u32).to_le_bytes());
+        assert_eq!(&frame[4..], body);
     }
 
     #[tokio::test]

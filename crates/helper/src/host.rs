@@ -22,8 +22,11 @@ use std::{
 
 use anyhow::Context;
 use tokio::{
-    io::{ReadHalf, WriteHalf},
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    io::{AsyncWrite, ReadHalf},
+    sync::{
+        OwnedSemaphorePermit,
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    },
     task::JoinHandle,
     time::{Instant, sleep_until, timeout},
 };
@@ -31,7 +34,7 @@ use vilicus_protocol::{SessionStatus, Uuid};
 
 use crate::{
     channel::{self, CHANNEL_VERSION, CtlMsg, HostInfo, HostMsg, StartSpec},
-    session::{Session, SpawnSpec, TapItem},
+    session::{HostTapItem, Session, SpawnSpec, TapItem},
 };
 
 /// How long a host that isn't connected waits before it tries again.
@@ -42,6 +45,8 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 const LOG_LINES: usize = 100;
 /// How long the last messages may take to leave before a host ends anyway.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+/// A helper that has stopped reading must not stall the console indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Others may read a marker, but neither write nor delete it.
 #[cfg(windows)]
 const FILE_SHARE_READ: u32 = 0x1;
@@ -129,7 +134,7 @@ impl Drop for Marker {
 /// Everything the host's loop reacts to.
 enum Event {
     /// The session's stream, from the tap, as messages.
-    Out(HostMsg),
+    Out(HostMsg, Option<OwnedSemaphorePermit>),
     /// The session's title or status may have changed.
     Changed,
     /// A connection attempt ended: the client, or the problem worth a log line (if any).
@@ -148,7 +153,7 @@ struct Conn {
     /// Whether the background part welcomed this host on this connection.
     welcomed: bool,
     /// `None` once [`Conn::finish`] let the writer run dry.
-    out: Option<UnboundedSender<HostMsg>>,
+    out: Option<UnboundedSender<(HostMsg, Option<OwnedSemaphorePermit>)>>,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
 }
@@ -161,16 +166,23 @@ impl Conn {
             id,
             welcomed: false,
             out: Some(out),
-            reader: tokio::spawn(read_ctl(read, id, events)),
-            writer: tokio::spawn(write_host(write, queue)),
+            reader: tokio::spawn(read_ctl(read, id, events.clone())),
+            writer: tokio::spawn(async move {
+                if write_host(write, queue).await.is_err() {
+                    let _ = events.send(Event::Lost(id));
+                }
+            }),
         }
     }
 
     fn send(&self, msg: HostMsg) {
+        self.forward(msg, None);
+    }
+
+    fn forward(&self, msg: HostMsg, slot: Option<OwnedSemaphorePermit>) {
         if let Some(out) = &self.out {
-            // Fails only once the writer stopped: the connection is broken, and the reader
-            // reports that.
-            let _ = out.send(msg);
+            // A stopped writer reports the lost connection and releases queued slots.
+            let _ = out.send((msg, slot));
         }
     }
 
@@ -201,18 +213,22 @@ async fn read_ctl(mut read: ReadHalf<channel::Client>, conn: u64, events: Unboun
 }
 
 /// A connection's writer: sends the queue in order until it closes or the pipe breaks.
-async fn write_host(mut write: WriteHalf<channel::Client>, mut queue: UnboundedReceiver<HostMsg>) {
-    while let Some(msg) = queue.recv().await {
-        if channel::write_frame(&mut write, &msg).await.is_err() {
-            return;
-        }
+async fn write_host(
+    mut write: impl AsyncWrite + Unpin,
+    mut queue: UnboundedReceiver<(HostMsg, Option<OwnedSemaphorePermit>)>,
+) -> std::io::Result<()> {
+    while let Some((msg, slot)) = queue.recv().await {
+        // A timeout may leave a partial frame. Abandon this pipe and reconnect.
+        timeout(WRITE_TIMEOUT, channel::write_frame(&mut write, &msg)).await??;
+        drop(slot);
     }
+    Ok(())
 }
 
 /// The tap's forwarder thread: the session's stream, in order, into the loop. Snapshots are
 /// built here, off the runtime, since a long history takes a while.
-fn forward_tap(tap: mpsc::Receiver<TapItem>, events: UnboundedSender<Event>) {
-    for item in tap {
+fn forward_tap(tap: mpsc::Receiver<HostTapItem>, events: UnboundedSender<Event>) {
+    for (item, slot) in tap {
         let msg = match item {
             TapItem::Output(data) => HostMsg::Output {
                 data: data.to_vec(),
@@ -228,7 +244,7 @@ fn forward_tap(tap: mpsc::Receiver<TapItem>, events: UnboundedSender<Event>) {
                 }
             }
         };
-        if events.send(Event::Out(msg)).is_err() {
+        if events.send(Event::Out(msg, slot)).is_err() {
             return;
         }
     }
@@ -346,13 +362,6 @@ fn host_info(session: &Session) -> HostInfo {
     }
 }
 
-/// What woke the loop.
-enum Wake {
-    Event(Option<Event>),
-    Connect,
-    GiveUp,
-}
-
 struct Host {
     args: HostArgs,
     events: UnboundedReceiver<Event>,
@@ -408,21 +417,16 @@ impl Host {
         loop {
             let retry = self.retry;
             // Only cancel-safe futures here; the work happens below, never cancelled.
-            let wake = tokio::select! {
-                event = self.events.recv() => Wake::Event(event),
-                () = sleep_until(retry.unwrap_or(give_up)), if retry.is_some() => Wake::Connect,
-                () = sleep_until(give_up), if self.session.is_none() => Wake::GiveUp,
-            };
-            let flow = match wake {
-                Wake::Event(Some(event)) => self.handle(event).await,
-                // No start in time. (`None` can't happen: `self.sender` keeps it open.)
-                Wake::GiveUp | Wake::Event(None) => ControlFlow::Break(()),
-                Wake::Connect => {
+            let event = tokio::select! {
+                event = self.events.recv() => event,
+                () = sleep_until(retry.unwrap_or(give_up)), if retry.is_some() => {
                     self.connect();
-                    ControlFlow::Continue(())
+                    continue;
                 }
+                () = sleep_until(give_up), if self.session.is_none() => return,
             };
-            if flow.is_break() {
+            let Some(event) = event else { return };
+            if self.handle(event).await.is_break() {
                 return;
             }
         }
@@ -430,7 +434,7 @@ impl Host {
 
     async fn handle(&mut self, event: Event) -> ControlFlow<()> {
         match event {
-            Event::Out(msg @ HostMsg::Snapshot { .. }) => {
+            Event::Out(msg @ HostMsg::Snapshot { .. }, _) => {
                 // Only to the connection that asked: a background part that came since may
                 // use the same request id, and the output in between is gone.
                 let asked_on = self.snapshots.pop_front();
@@ -438,7 +442,7 @@ impl Host {
                     self.send(msg);
                 }
             }
-            Event::Out(msg) => {
+            Event::Out(msg, slot) => {
                 if let (Some((shell_pid, shell_created)), HostMsg::Output { data }) =
                     (self.codex_shell, &msg)
                     && let Some(idle) = codex_composer_idle(data)
@@ -451,7 +455,9 @@ impl Host {
                         idle,
                     });
                 }
-                self.send(msg);
+                if let Some(conn) = self.welcomed() {
+                    conn.forward(msg, slot);
+                }
             }
             Event::Changed => self.report_changes(),
             Event::Attempt(result) => self.attempted(result),
@@ -642,7 +648,7 @@ impl Host {
             .filter(|dir| dir.is_dir())
             .map(|dir| crate::workspace::cwd_file(&dir, self.args.id));
         spec.cwd_file.clone_from(&cwd_file);
-        match Session::spawn_tapped(spec, on_change) {
+        match Session::spawn_for_host(spec, on_change) {
             Ok((session, tap)) => {
                 #[cfg(unix)]
                 if let (Some(file), Some(pid)) = (cwd_file, session.shell_pid()) {
@@ -700,5 +706,35 @@ impl Host {
                 self.send(HostMsg::Exited { code });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use tokio::sync::Semaphore;
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_holds_slots_through_flush_and_releases_the_queue_on_timeout() {
+        let (write, mut read) = tokio::io::duplex(1);
+        let (tx, rx) = unbounded_channel();
+        let slots = Arc::new(Semaphore::new(3));
+        for byte in b"ABC" {
+            let msg = HostMsg::Output { data: vec![*byte] };
+            let permit = slots.clone().try_acquire_owned().unwrap();
+            tx.send((msg, Some(permit))).unwrap();
+        }
+        let task = tokio::spawn(write_host(write, rx));
+        tokio::task::yield_now().await;
+        assert_eq!(slots.available_permits(), 0);
+        let first = channel::read_frame::<_, HostMsg>(&mut read).await.unwrap();
+        assert!(matches!(first, Some(HostMsg::Output {data}) if data == b"A"));
+        assert_eq!(slots.available_permits(), 1);
+        // The helper stops reading mid-frame. Both the active and queued
+        // permits must return, even though neither write can finish.
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(slots.available_permits(), 3);
+        assert!(tx.is_closed());
     }
 }
