@@ -20,6 +20,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    net::SocketAddr,
     ops::ControlFlow,
     sync::{
         Arc, Mutex, TryLockError,
@@ -84,6 +85,7 @@ pub(crate) async fn run(
 ) {
     let mut link = Link::new(state.clone(), wake, commands);
     let mut retry = FIRST_RETRY;
+    let mut first_attempt = true;
     loop {
         // The config as it is now: a rename or new addresses apply from here.
         let (config, last) = {
@@ -97,9 +99,10 @@ pub(crate) async fn run(
             .map(|relay| relay_name(&machines, &state, &relay.address));
         // The UI's requests are handled meanwhile, so none waits for the connection.
         let attempt = tokio::select! {
-            result = connect(&config, last.as_deref(), via.as_deref(), Profile::Desktop) => result,
+            result = connect(&config, last.as_deref(), via.as_deref(), Profile::Desktop { first_attempt }) => result,
             () = link.offline() => return,
         };
+        first_attempt = false;
         match attempt {
             Ok(Login { conn, about }) => {
                 retry = FIRST_RETRY;
@@ -199,7 +202,7 @@ fn failure(mut failures: Vec<(usize, String)>, order: &[&str]) -> String {
 
 #[derive(Clone, Copy)]
 enum Profile {
-    Desktop,
+    Desktop { first_attempt: bool },
     Download { was_relayed: bool },
 }
 
@@ -346,8 +349,41 @@ impl Conn {
     }
 }
 
+/// A window and its local helper often start together. Don't wait for the OS's
+/// TCP retransmission timer (or the reconnect backoff) if we beat the listener.
+/// Only retry the TCP connect, never the WebSocket handshake or authentication.
+async fn local_stream(address: SocketAddr) -> std::io::Result<TcpStream> {
+    const STEP: Duration = Duration::from_millis(100);
+    for _ in 0..10 {
+        let next = Instant::now() + STEP;
+        match tokio::time::timeout_at(next, TcpStream::connect(address)).await {
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                sleep_until(next).await
+            }
+            Ok(result) => return result,
+            Err(_) => {}
+        }
+    }
+    // Fall back to the normal connection timeout and error handling.
+    TcpStream::connect(address).await
+}
+
 /// Opens the WebSocket to `address`.
-async fn open(address: &str) -> Result<Ws, String> {
+async fn open(address: &str, starting_local: bool) -> Result<Ws, String> {
+    if starting_local
+        && let Ok(addr) = address.parse::<SocketAddr>()
+        && addr.ip().is_loopback()
+    {
+        let stream = local_stream(addr).await.map_err(|e| failed(e.into()))?;
+        stream.set_nodelay(true).map_err(|e| failed(e.into()))?;
+        let (ws, _) = tokio_tungstenite::client_async(
+            format!("ws://{address}/"),
+            MaybeTlsStream::Plain(stream),
+        )
+        .await
+        .map_err(failed)?;
+        return Ok(ws);
+    }
     // Typed keys go out one by one; Nagle's algorithm would hold them back.
     let (ws, _) = connect_async_with_config(format!("ws://{address}/"), None, true)
         .await
@@ -363,7 +399,16 @@ fn failed(e: tungstenite::Error) -> String {
 /// `CONNECT_TIMEOUT`.
 async fn direct(address: &str, config: &MachineConfig, profile: Profile) -> Result<Login, String> {
     let attempt = async {
-        let ws = open(address).await?;
+        let ws = open(
+            address,
+            matches!(
+                profile,
+                Profile::Desktop {
+                    first_attempt: true
+                }
+            ) && config.key.is_none(),
+        )
+        .await?;
         let (conn, mut about) =
             login(ws, config.key.as_ref(), &config.token, config.id, profile).await?;
         about.address = Some(address.to_owned());
@@ -388,7 +433,7 @@ async fn relayed(
     profile: Profile,
 ) -> Result<Login, String> {
     let attempt = async {
-        let mut ws = open(&relay.address).await?;
+        let mut ws = open(&relay.address, false).await?;
         let ask = ClientMsg::Relay {
             to,
             token: relay.token.clone(),
@@ -1528,6 +1573,24 @@ mod tests {
 
     use super::*;
     use crate::{ConnState, MachineConfig};
+
+    #[tokio::test]
+    async fn local_connection_can_start_before_the_helper_listens() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        let helper = tokio::spawn(async move {
+            sleep(Duration::from_millis(250)).await;
+            let listener = socket.listen(1).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+        timeout(CONNECT_TIMEOUT, open(&address, true))
+            .await
+            .unwrap()
+            .unwrap();
+        helper.await.unwrap();
+    }
 
     struct Fixture {
         link: Link,

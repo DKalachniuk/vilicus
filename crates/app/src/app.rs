@@ -188,6 +188,8 @@ pub struct App {
     selected: Option<(usize, Uuid)>,
     history: History,
     #[cfg(windows)]
+    hwnd: Option<std::num::NonZeroIsize>,
+    #[cfg(windows)]
     tabs: Option<crate::switching::windows_tabs::Tabs>,
     /// The session this window views (attached in the client); follows `selected`.
     attached: Option<(usize, Uuid)>,
@@ -216,6 +218,7 @@ pub struct App {
     autofit: AutoFit,
     /// Problems from starting up (logon entry, background part), shown in the sidebar.
     notes: Vec<String>,
+    launcher: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     /// Set by the signal thread: bring the window forward.
     show: Arc<AtomicBool>,
     /// Set by the signal thread when a "needs you" notification was clicked: show the feed.
@@ -348,11 +351,15 @@ impl Selection {
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        mut notes: Vec<String>,
-        first_launch: bool,
+        launch: crate::Launch,
         quitting: Arc<AtomicBool>,
         restart: Arc<Mutex<Option<PathBuf>>>,
     ) -> App {
+        let crate::Launch {
+            mut notes,
+            first_launch,
+            launcher,
+        } = launch;
         install_fonts(&cc.egui_ctx);
         install_style(&cc.egui_ctx);
         let show = Arc::new(AtomicBool::new(false));
@@ -383,6 +390,14 @@ impl App {
             selected: None,
             history: History::default(),
             #[cfg(windows)]
+            hwnd: {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                cc.window_handle().ok().and_then(|h| match h.as_raw() {
+                    RawWindowHandle::Win32(window) => Some(window.hwnd),
+                    _ => None,
+                })
+            },
+            #[cfg(windows)]
             tabs: crate::switching::windows_tabs::Tabs::new(cc),
             attached: None,
             minimized: Minimized::default(),
@@ -410,6 +425,7 @@ impl App {
             pane: None,
             autofit: AutoFit::default(),
             notes,
+            launcher,
             show,
             show_feed,
             feed: FeedView::default(),
@@ -953,11 +969,50 @@ impl App {
     }
 }
 
-/// egui-winit starts its input focus flag at false and updates it on focus events.
-/// eframe also samples the window's current focus for each native frame.
-fn sync_window_focus(input: &mut egui::RawInput) {
-    if let Some(focused) = input.viewport().focused {
+/// On Windows both winit's has_focus and the event flag are cached. Missing an
+/// activation message can leave both false even while Windows delivers keys.
+#[cfg(windows)]
+fn keyboard_focus(hwnd: std::num::NonZeroIsize, input: &egui::RawInput) -> bool {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus},
+        WindowsAndMessaging::{GetForegroundWindow, IsIconic},
+    };
+    let window = hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: this runs on the window thread while eframe owns the root HWND.
+    // Never activate a background window or redirect focus from another control.
+    unsafe {
+        if GetForegroundWindow() != window || IsIconic(window) != 0 {
+            return false;
+        }
+        let target = GetFocus();
+        if target.is_null()
+            && GetActiveWindow() == window
+            && IsWindowEnabled(window) != 0
+            && input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        {
+            SetFocus(window);
+            return GetFocus() == window;
+        }
+        target == window
+    }
+}
+
+/// Keep egui's keyboard gate and the viewport used for auto-fit in agreement.
+fn sync_window_focus(input: &mut egui::RawInput, native: Option<bool>) {
+    if let Some(focused) = native.or(input.viewport().focused) {
         input.focused = focused;
+        if let Some(viewport) = input.viewports.get_mut(&input.viewport_id) {
+            viewport.focused = Some(focused);
+        }
     }
 }
 
@@ -1023,7 +1078,11 @@ impl FeedAction {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        sync_window_focus(input);
+        #[cfg(windows)]
+        let native = self.hwnd.map(|hwnd| keyboard_focus(hwnd, input));
+        #[cfg(not(windows))]
+        let native = None;
+        sync_window_focus(input, native);
         if ctx.memory(|m| m.top_modal_layer().is_none())
             && let Some(target) = self.history.keyboard(input, self.selected)
         {
@@ -1044,6 +1103,21 @@ impl eframe::App for App {
     /// Runs every tick, also while the window is hidden, so signals are handled here.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let start = Instant::now();
+        // The launcher can wait up to ten seconds. Never block the first frame or typing.
+        if let Some(launcher) = self.launcher.take() {
+            if launcher.is_finished() {
+                if let Err(e) = launcher
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("launcher stopped unexpectedly")))
+                {
+                    self.notes
+                        .push(format!("Couldn't start the background part: {e}"));
+                }
+            } else {
+                self.launcher = Some(launcher);
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
         #[cfg(windows)]
         if let Some(request) = self.tabs.as_ref().and_then(|tabs| tabs.request()) {
             use crate::switching::windows_tabs::Request;
@@ -1074,7 +1148,7 @@ impl eframe::App for App {
         // What waits for the user: the title, the taskbar icon and its flash. Here, not in `ui`:
         // `logic` runs every tick, also while the window is minimized or hidden, which is when
         // the badge and the flash matter. Only a change sends anything.
-        let focused = ctx.input(|i| i.focused);
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(i.focused));
         for command in self.attention.commands(self.waiting_now(), focused) {
             ctx.send_viewport_cmd(command);
         }
@@ -1779,7 +1853,7 @@ mod tests {
             if !text.is_empty() {
                 raw.events.push(egui::Event::Text(text.to_owned()));
             }
-            sync_window_focus(&mut raw);
+            sync_window_focus(&mut raw, None);
             let mut input = Vec::new();
             ctx.run_ui(raw, |ui| {
                 let pane = terminal::show(
@@ -1797,6 +1871,46 @@ mod tests {
         frame(false, true, "");
         assert_eq!(frame(false, true, "x"), b"x");
         assert!(frame(true, false, "y").is_empty());
+    }
+
+    #[test]
+    fn stale_focus_on_launch_does_not_block_restored_sessions() {
+        let ctx = egui::Context::default();
+        let mut screens = [Screen::new(80, 24, 0), Screen::new(80, 24, 0)];
+        let mut frame = |session: usize, cached: bool, native: bool, text: &str| {
+            let mut raw = egui::RawInput {
+                focused: cached,
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&raw.viewport_id).unwrap().focused = Some(cached);
+            if !text.is_empty() {
+                raw.events.push(egui::Event::Text(text.into()));
+            }
+            sync_window_focus(&mut raw, Some(native));
+            assert_eq!(raw.viewport().focused, Some(native));
+            let mut typed = Vec::new();
+            ctx.run_ui(raw, |ui| {
+                typed.extend(
+                    terminal::show(
+                        ui,
+                        egui::Id::unique(session),
+                        Some(&mut screens[session]),
+                        false,
+                        Ok("Open"),
+                    )
+                    .input,
+                );
+            })
+            .drop_without_applying_deltas();
+            typed
+        };
+        // The pane is restored before the OS gives the window the keyboard.
+        frame(0, false, false, "");
+        assert_eq!(frame(0, false, true, "a"), b"a");
+        terminal::focus(&ctx);
+        assert_eq!(frame(1, false, true, "b"), b"b");
+        assert!(frame(1, true, false, "c").is_empty());
+        assert_eq!(frame(1, false, true, "d"), b"d");
     }
 
     #[test]
