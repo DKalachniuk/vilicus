@@ -29,7 +29,8 @@ zip = { version = "9.10", default-features = false, features = ["deflate-flate2-
 libc = "0.2"
 shlex = "2"
 # Manual release checks use the same Rustls provider as the web gateway.
-ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
+rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [target.'cfg(windows)'.dependencies]

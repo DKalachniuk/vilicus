@@ -139,13 +139,24 @@ fn download(name: &str, limit: u64, timeout_secs: u64) -> anyhow::Result<Vec<u8>
         .provider(TlsProvider::NativeTls)
         .root_certs(RootCerts::PlatformVerifier);
     #[cfg(unix)]
+    let roots = {
+        let native = rustls_native_certs::load_native_certs();
+        ensure!(!native.certs.is_empty(), "No system TLS certificates found");
+        RootCerts::from(
+            native
+                .certs
+                .iter()
+                .map(|cert| ureq::tls::Certificate::from_der(cert).to_owned()),
+        )
+    };
+    #[cfg(unix)]
     #[allow(
         deprecated,
         reason = "use the same ring provider as the web gateway for cross builds"
     )]
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
-        .root_certs(RootCerts::WebPki)
+        .root_certs(roots)
         .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()));
     let agent = ureq::Agent::config_builder()
         .tls_config(tls.build())
