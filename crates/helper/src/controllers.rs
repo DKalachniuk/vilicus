@@ -55,6 +55,7 @@ use crate::{
 };
 
 mod allowances;
+pub(crate) mod factory;
 mod scheduler;
 mod supervisor;
 
@@ -213,6 +214,7 @@ fn apply_claims(
 /// One controller's settings here, and when they were set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Setting {
+    factory: factory::Store,
     automation: vilicus_protocol::automation::AutomationMemory,
     welcome_pending: bool,
     schedule_status: BTreeMap<Uuid, ScheduleStatus>,
@@ -254,6 +256,11 @@ impl Setting {
     /// `last_summary` is the feed's (`Hub::controllers` fills it).
     fn info(&self, sessions: &HashMap<Option<String>, Uuid>) -> ControllerInfo {
         ControllerInfo {
+            factory: self
+                .settings
+                .project
+                .as_ref()
+                .map(|_| Box::new(self.factory.board.clone())),
             settings: self.settings.clone(),
             rev: self.rev,
             session: sessions.get(&self.key()).copied(),
@@ -750,6 +757,7 @@ impl Controllers {
         }
         let schedule_status = scheduler::reconcile(&s, previous, now, &*self.clock);
         let setting = Setting {
+            factory: previous.map(|p| p.factory.clone()).unwrap_or_default(),
             automation: previous.map(|p| p.automation.clone()).unwrap_or_default(),
             welcome_pending: welcome_pending
                 || (s.on && previous.is_some_and(|p| p.welcome_pending)),
@@ -1066,6 +1074,8 @@ struct RootEntry {
 
 #[derive(Serialize, Deserialize)]
 struct ProjectEntry {
+    #[serde(default, skip_serializing_if = "factory::Store::empty")]
+    factory: factory::Store,
     #[serde(default, skip_serializing_if = "empty_memory")]
     automation: vilicus_protocol::automation::AutomationMemory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1126,6 +1136,7 @@ impl FileContents {
             ..FileContents::default()
         };
         for Setting {
+            factory,
             automation,
             welcome_pending,
             settings: s,
@@ -1141,6 +1152,7 @@ impl FileContents {
             let codex_on = s.on && s.provider == AgentProvider::Codex;
             match s.project {
                 Some(name) => file.project.push(ProjectEntry {
+                    factory,
                     automation,
                     schedules: s.schedules,
                     schedule_status,
@@ -1189,6 +1201,7 @@ impl FileContents {
     fn contents(self) -> Contents {
         let mut settings: Vec<Setting> = Vec::new();
         let root = self.root.map(|r| Setting {
+            factory: Default::default(),
             automation: Default::default(),
             welcome_pending: r.welcome_pending,
             schedule_status: r.schedule_status,
@@ -1208,6 +1221,7 @@ impl FileContents {
             missed_summary: false,
         });
         let projects = self.project.into_iter().map(|p| Setting {
+            factory: p.factory,
             automation: p.automation,
             welcome_pending: false,
             schedule_status: p.schedule_status,

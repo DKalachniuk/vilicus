@@ -3,6 +3,7 @@
 mod action_log;
 pub mod automation;
 pub mod cron;
+pub mod factory;
 pub use action_log::{ActionRecord, ActionSource, LogQuery};
 pub mod performance;
 mod session_updates;
@@ -771,6 +772,8 @@ pub struct ControllerSettings {
 /// A controller as one machine has it: its settings there and how it is doing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControllerInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory: Option<Box<factory::Board>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub schedule_status: std::collections::BTreeMap<Uuid, ScheduleStatus>,
     pub settings: ControllerSettings,
@@ -2932,6 +2935,7 @@ mod tests {
             session: None,
             gave_up: false,
             missed_summary: false,
+            factory: None,
             schedule_status: Default::default(),
             last_summary: None,
         };
@@ -2942,6 +2946,7 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<ControllerInfo>(&json).unwrap(), bare);
         let full = ControllerInfo {
+            factory: None,
             schedule_status: Default::default(),
             settings: acme,
             rev: 8,

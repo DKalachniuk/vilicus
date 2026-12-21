@@ -1135,6 +1135,8 @@ async fn worker_tools_follow_the_persisted_parent_and_project() {
             "send",
             "tell_controller",
             "read_diagnostics",
+            "complete_scan",
+            "finish_step",
             "list_schedules",
             "create_schedule",
             "update_schedule",
@@ -1146,6 +1148,14 @@ async fn worker_tools_follow_the_persisted_parent_and_project() {
         .until_json("get_project", json!({}), |p| p["name"] == "Acme")
         .await;
     assert_eq!(project["description"], "Check release regressions");
+    // Ordinary workers cannot inject events or finish another worker's stage.
+    mcp.err(
+        "complete_scan",
+        json!({"scan":Uuid::new_v4(),"events":[],"checkpoint":""}),
+    )
+    .await;
+    mcp.err("finish_step", json!({"success":true,"summary":"test"}))
+        .await;
     assert!(
         mcp.err("get_project", json!({"project":"Beta"}))
             .await
@@ -2433,4 +2443,94 @@ async fn tell_controller_queues_tagged_root_and_is_capped_at_10_an_hour() {
     mcp.until("tell_controller", tell, |text, _| text == PAUSED)
         .await;
     assert_eq!(claude_of(&node.hub, controller).queued.len(), 10);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automation_results_travel_from_assigned_workers_to_the_desktop() {
+    use vilicus_client::{Client, Outcome, automation::AutomationAction, factory::*};
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path(), Some(SLEEP)).await;
+    node.hub
+        .set_controller(ControllerSettings {
+            project: Some("Acme".into()),
+            on: true,
+            folder: None,
+            instructions: String::new(),
+            schedules: None,
+            summary_time: "09:00".into(),
+            provider: Default::default(),
+            codex_skip_permissions: false,
+        })
+        .unwrap();
+    let watcher = idle_worker(&node.hub, "Watcher");
+    let desktop = Client::new(vec![local(node.addr)], Arc::new(|| {}));
+    eventually("desktop connected", || desktop.lock(0).controllers_known).await;
+    let board = || *desktop.lock(0).controllers[0].factory.clone().unwrap();
+    let source = Uuid::new_v4();
+    let rule = Rule {
+        id: source,
+        name: "Alerts".into(),
+        enabled: true,
+        minutes: 30,
+        session: Some(watcher),
+        provider: Default::default(),
+        instruction: "Read incidents".into(),
+        kind: "alert".into(),
+        filter_key: String::new(),
+        filter_value: String::new(),
+        steps: vec![Step {
+            name: "Check".into(),
+            goal: "Read only".into(),
+            provider: Default::default(),
+            approval: false,
+        }],
+    };
+    for action in [Action::Save { rule }, Action::Scan { source }] {
+        let request = desktop.project_automation(
+            0,
+            "Acme",
+            AutomationAction::Factory {
+                action: Box::new(action),
+            },
+        );
+        eventually("desktop command accepted", || {
+            let Some(answer) = desktop.take_outcome(0, request) else {
+                return false;
+            };
+            assert!(matches!(answer, Outcome::Done), "{answer:?}");
+            true
+        })
+        .await;
+    }
+    eventually("scan reserved", || {
+        board().sources.first().is_some_and(|s| s.scan.is_some())
+    })
+    .await;
+    let scan = board().sources[0].scan.unwrap();
+    let mut mcp = Mcp::start(Role::Worker, local(node.addr), Some(watcher));
+    mcp.initialize().await;
+    mcp.ok("complete_scan", json!({
+        "scan":scan,"events":[{"kind":"alert","external_id":"db","revision":"123","title":"Slow queries"}],"checkpoint":"123"
+    })).await;
+    let session = || board().items.first()?.attempts.first().map(|a| a.session);
+    eventually("stage launched", || {
+        session().is_some_and(|id| node.hub.list().iter().any(|s| s.id == id))
+    })
+    .await;
+    let mut stage = Mcp::start(Role::Worker, local(node.addr), session());
+    stage.initialize().await;
+    stage
+        .ok(
+            "finish_step",
+            json!({"summary":"Investigate indexing","success":true}),
+        )
+        .await;
+    eventually("stage report visible", || {
+        board().items[0].attempts[0]
+            .report
+            .as_ref()
+            .is_some_and(|r| r.summary == "Investigate indexing")
+    })
+    .await;
+    assert_eq!(board().sources[0].checkpoint, "123");
 }

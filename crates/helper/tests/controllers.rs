@@ -2914,3 +2914,168 @@ fn a_quick_second_pause_sends_no_second_esc() {
     rig.hub.set_paused(true);
     assert_eq!(rig.hub.test_interrupts(), [id, id]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn factory_scan_approval_and_handoff_use_the_controller_host() {
+    use vilicus_protocol::{AgentProvider, automation::AutomationAction, factory::*};
+    let rig = Rig::new("", summary_timing());
+    let owner = rig.acme_running();
+    let (addr, _server) = serve_on_any_port(&rig.hub).await;
+    let (mut window, features) =
+        connect_with_features(addr, TOKEN, &[FEATURE_CONTROLLERS, FEATURE]).await;
+    assert!(features.iter().any(|f| f == FEATURE));
+    let message = |request, action| ClientMsg::ProjectAutomation {
+        project: "Acme".into(),
+        request,
+        action: AutomationAction::Factory {
+            action: Box::new(action),
+        },
+    };
+    let board = || *rig.controller(Some("Acme")).factory.unwrap();
+    let source = Uuid::new_v4();
+    let stage = |approval| Step {
+        name: "Plan".into(),
+        goal: "Draft a plan".into(),
+        provider: AgentProvider::Claude,
+        approval,
+    };
+    let rule = Rule {
+        id: source,
+        name: "Engineering".into(),
+        enabled: true,
+        provider: AgentProvider::Claude,
+        minutes: 5,
+        session: None,
+        instruction: "Find ready issues".into(),
+        kind: "ticket.ready".into(),
+        filter_key: "team".into(),
+        filter_value: "api".into(),
+        steps: vec![stage(true), stage(false)],
+    };
+    ask(&mut window, message(1, Action::Save { rule }), 1)
+        .await
+        .unwrap();
+    rig.hub.set_paused(true);
+    assert!(
+        ask(&mut window, message(2, Action::Scan { source }), 2)
+            .await
+            .is_err()
+    );
+    rig.clock.advance(Duration::from_secs(300));
+    assert!(board().sources[0].scan.is_none());
+    rig.hub.set_paused(false);
+    let s = until(TIMEOUT, "watcher started", || {
+        let s = board().sources.remove(0);
+        listed(&rig.hub, s.watcher?)?
+            .claude
+            .filter(|a| a.turns == 1)?;
+        Some(s)
+    });
+    let worker = s.watcher.unwrap();
+    let scan = s.scan.unwrap();
+    let event = Event {
+        kind: "ticket.ready".into(),
+        external_id: "API-42".into(),
+        revision: "1".into(),
+        title: "Build the thing".into(),
+        attributes: [("team".into(), "api".into())].into(),
+    };
+    let complete = |worker, events| Action::CompleteScan {
+        worker,
+        scan,
+        events,
+        checkpoint: "next".into(),
+        error: None,
+    };
+    assert!(
+        ask(&mut window, message(3, complete(owner, vec![])), 3)
+            .await
+            .is_err()
+    );
+    let mut invalid = event.clone();
+    invalid.revision.clear();
+    assert!(
+        ask(
+            &mut window,
+            message(4, complete(worker, vec![event.clone(), invalid])),
+            4
+        )
+        .await
+        .is_err()
+    );
+    assert!(board().sources[0].checkpoint.is_empty());
+    assert!(board().items.is_empty());
+    let mut other = event.clone();
+    other.attributes.clear();
+    let accepted = complete(worker, vec![other, event.clone(), event]);
+    ask(&mut window, message(5, accepted.clone()), 5)
+        .await
+        .unwrap();
+    assert!(ask(&mut window, message(6, accepted), 6).await.is_err());
+    assert_eq!(board().sources[0].checkpoint, "next");
+    assert_eq!(board().items.len(), 1);
+    let i = board().items.remove(0);
+    assert_eq!(i.phase, Phase::Approval);
+    assert!(i.attempts.is_empty());
+    let approve = Action::Decide {
+        item: i.id,
+        stage: 0,
+        attempts: 0,
+        approve: true,
+    };
+    ask(&mut window, message(7, approve.clone()), 7)
+        .await
+        .unwrap();
+    assert!(ask(&mut window, message(8, approve), 8).await.is_err());
+    let running = |stage| {
+        until(TIMEOUT, "stage worker", || {
+            let i = board().items.remove(0);
+            if i.stage != stage || i.phase != Phase::Running {
+                return None;
+            }
+            let id = i.attempts.last()?.session;
+            let s = listed(&rig.hub, id)?;
+            assert!(!s.command.contains("--dangerously-skip-permissions"));
+            Some(id)
+        })
+    };
+    let first = running(0);
+    let report = |worker| Action::FinishStep {
+        worker,
+        report: Report {
+            success: true,
+            summary: "Ready for review".into(),
+        },
+    };
+    assert!(
+        ask(&mut window, message(9, report(worker)), 9)
+            .await
+            .is_err()
+    );
+    ask(&mut window, message(10, report(first)), 10)
+        .await
+        .unwrap();
+    let second = running(1);
+    assert_ne!(first, second);
+    ask(&mut window, message(11, report(second)), 11)
+        .await
+        .unwrap();
+    until(TIMEOUT, "completed", || {
+        (board().items[0].phase == Phase::Done).then_some(())
+    });
+    assert!(
+        rig.hub.turns(None, Some(second), None)[0].turns[0]
+            .prompt
+            .contains("Ready for review")
+    );
+    assert_eq!(board().items[0].attempts.len(), 2);
+    assert!(listed(&rig.hub, worker).is_some());
+    ask(&mut window, message(12, Action::Scan { source }), 12)
+        .await
+        .unwrap();
+    until(TIMEOUT, "second scan", || {
+        let s = board().sources.remove(0);
+        assert_eq!(s.watcher, Some(worker));
+        (s.scan.is_some() && s.scan != Some(scan)).then_some(())
+    });
+}

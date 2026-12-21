@@ -460,6 +460,7 @@ pub struct Dialogs {
     discarded_listings: Vec<(usize, RequestId)>,
     /// The root controller's dialog.
     pub root: Option<RootDialog>,
+    pub factory: Option<crate::factory::Dialog>,
 }
 
 impl Dialogs {
@@ -481,7 +482,10 @@ impl Dialogs {
 
     /// Whether a dialog is over the window (keys then don't reach the session).
     pub fn is_open(&self) -> bool {
-        self.form.is_some() || self.remove.is_some() || self.root.is_some()
+        self.form.is_some()
+            || self.remove.is_some()
+            || self.root.is_some()
+            || self.factory.is_some()
     }
 
     /// Opens the form for a new project (`None`) or for the project with key `key` (nothing
@@ -2274,6 +2278,7 @@ mod tests {
             session: None,
             gave_up: false,
             missed_summary: false,
+            factory: None,
             schedule_status: Default::default(),
             last_summary: None,
         }];
@@ -2331,6 +2336,7 @@ mod tests {
             session: None,
             gave_up: false,
             missed_summary: false,
+            factory: None,
             schedule_status: Default::default(),
             last_summary: None,
         }];

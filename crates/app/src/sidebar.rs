@@ -935,6 +935,27 @@ fn controller_session_details(
 
 /// The notes under a controller's row: `gave up` and `no summary today`.
 fn controller_notes(ui: &mut Ui, info: &vilicus_client::ControllerInfo, indent: i8) {
+    if let Some(board) = &info.factory {
+        let pending = board
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.phase,
+                    vilicus_client::factory::Phase::Approval
+                        | vilicus_client::factory::Phase::Failed
+                )
+            })
+            .count();
+        if pending > 0 {
+            note(
+                ui,
+                &format!("Automations · {pending} pending"),
+                color(theme::WARNING),
+                indent,
+            );
+        }
+    }
     if info.gave_up {
         note(ui, "gave up", color(theme::WARNING), indent);
     }
@@ -951,6 +972,16 @@ fn controller_menu(
     current: Option<&(usize, vilicus_client::ControllerInfo)>,
     action: &mut Option<SidebarAction>,
 ) {
+    if let Some((machine, info)) = current
+        && let Some(project) = &info.settings.project
+        && info.factory.is_some()
+        && ui.button("Automations…").clicked()
+    {
+        *action = Some(SidebarAction::Controller(ControllerAction::Factory {
+            machine: *machine,
+            project: project.clone(),
+        }));
+    }
     if current.is_some_and(|(m, _)| machines[*m].online && machines[*m].scheduler)
         && ui.button("Scheduler…").clicked()
     {
@@ -4587,6 +4618,7 @@ mod tests {
             session,
             gave_up: false,
             missed_summary: false,
+            factory: None,
             schedule_status: Default::default(),
             last_summary: None,
         }

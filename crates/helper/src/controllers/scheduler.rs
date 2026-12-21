@@ -283,12 +283,37 @@ fn dispatch(
         controller.settings.provider,
         controller.settings.codex_skip_permissions,
     );
+    let info = start_worker(
+        hub,
+        Uuid::new_v4(),
+        project,
+        task,
+        provider,
+        schedule.prompt.clone(),
+        skip_permissions,
+    )?;
+    Ok(format!("Started session {}", info.id))
+}
+
+pub(super) fn start_worker(
+    hub: &Hub,
+    credential: Uuid,
+    project: &str,
+    task: String,
+    provider: AgentProvider,
+    prompt: String,
+    skip_permissions: bool,
+) -> Result<vilicus_protocol::SessionInfo, String> {
+    let from = MessageFrom::Controller {
+        project: project.to_owned(),
+    };
     hub.allow(Allowance::Start {
         project: project.to_owned(),
         task: task.clone(),
     })?;
-    let info = hub
-        .spawn(SpawnRequest {
+    hub.spawn_with_credential(
+        credential,
+        SpawnRequest {
             project: Some(project.to_owned()),
             task: Some(task),
             provider,
@@ -303,15 +328,15 @@ fn dispatch(
             cols: 120,
             rows: 30,
             claude: Some(ClaudeSpawn {
-                prompt: Some(schedule.prompt.clone()),
+                prompt: Some(prompt),
                 skip_permissions,
                 from: Some(from),
                 args: String::new(),
             }),
             ..Default::default()
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(format!("Started session {}", info.id))
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// When `schedule` is next due after `now` (unix ms): one interval on, or the next minute its
