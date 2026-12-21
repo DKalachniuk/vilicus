@@ -6,10 +6,6 @@
 //! never while the state is locked. Requests go to the machine's network task through a
 //! queue, so they never block the caller.
 //!
-//! A client made with [`Client::new_with`] also sends builds: the newest published build of
-//! each processor type it finds on disk goes to every connected helper that runs an older one
-//! (see [`update`]).
-//!
 //! Members of this computer's machine network (a [`MachineConfig`] with the network key) are
 //! reached over secure connections at any of their addresses, only as the machine they are
 //! (its id), and through this computer's own background part when no address works
@@ -24,34 +20,30 @@ pub mod update;
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Runtime, sync::mpsc};
-pub use update::{BUSY_RETRY, RESCAN};
 use vilicus_protocol::ClientMsg;
 pub use vilicus_protocol::{
     AgentProvider, Allowance, ClaudeInfo, ClaudeRole, ClaudeSpawn, ClaudeState, CodexSpawn,
     ControllerInfo, ControllerSettings, DesktopState, DiagnosticScope, FEATURE_CODEX_CONTROLLERS,
     FEATURE_CODEX_SESSIONS, FEATURE_CONTROLLER_SCHEDULER, FEATURE_CONTROLLERS,
     FEATURE_DIRECT_PROJECT_SCHEDULES, FEATURE_NETWORK, FEATURE_PROJECT_FOLDERS, FEATURE_PROJECTS,
-    FEATURE_SCHEDULE_ACTIONS, FEATURE_SCHEDULE_PERMISSIONS, FEATURE_UPDATE, FailedUpdate,
-    FeedAuthor, FeedEntry, FeedKind, FeedSession, JoinProgress, JoinRequestInfo, MemberInfo,
-    MessageFrom, NearbyMachine, NeedsYouState, NetworkInfo, NewEntry, ProjectInfo, PromptSchedule,
-    QueuedInfo, RequestId, ScheduleAction, SchedulePatch, ScheduleStatus, ScheduleTarget,
-    SessionInfo, SessionStatus, SessionTurns, TurnInfo, UPDATE_MAX_SIZE, Uuid,
+    FEATURE_SCHEDULE_ACTIONS, FEATURE_SCHEDULE_PERMISSIONS, FailedUpdate, FeedAuthor, FeedEntry,
+    FeedKind, FeedSession, JoinProgress, JoinRequestInfo, MemberInfo, MessageFrom, NearbyMachine,
+    NeedsYouState, NetworkInfo, NewEntry, ProjectInfo, PromptSchedule, QueuedInfo, RequestId,
+    ScheduleAction, SchedulePatch, ScheduleStatus, ScheduleTarget, SessionInfo, SessionStatus,
+    SessionTurns, TurnInfo, UPDATE_MAX_SIZE, Uuid,
 };
 pub use vilicus_protocol::{
     ControllerClaim, FEATURE_AUTOMATION_ADVICE, FEATURE_CRON_SCHEDULES,
     FEATURE_REMOTE_CONTROLLER_OFF, automation, cron,
 };
-pub use vilicus_release::Keys;
 pub use vilicus_secure::NetworkKey;
 pub use vilicus_term::Screen;
 
@@ -193,8 +185,6 @@ pub struct MachineState {
     pub outcomes: HashMap<RequestId, Outcome>,
     /// What the helper said about its build at its latest login. Kept while offline.
     pub helper: HelperBuild,
-    /// Where sending a build to this machine stands.
-    pub update: UpdateNote,
     /// The machine's id in its network, from its latest login (`None` for a helper without the
     /// network). Kept while offline.
     pub machine_id: Option<Uuid>,
@@ -236,8 +226,7 @@ pub struct MachineState {
     pub claims: Vec<ControllerClaim>,
 }
 
-/// What a helper said about its build in `auth_ok`. All empty for a helper without the
-/// `update` feature.
+/// What a helper said about its build in `auth_ok`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HelperBuild {
     /// The running build's id; `None` for a development build (never sent anything).
@@ -250,56 +239,6 @@ pub struct HelperBuild {
     pub exe: Option<String>,
     /// The newest update this helper rejected that is newer than its running build.
     pub failed: Option<FailedUpdate>,
-}
-
-/// Where sending a build to a machine stands.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum UpdateNote {
-    #[default]
-    None,
-    /// `sent` of `size` bytes of `build` have arrived. Ends with the connection.
-    Sending { build: String, sent: u64, size: u64 },
-    /// The helper didn't want `build` (e.g. its folder isn't writable). Not sent again on this
-    /// connection; cleared when the machine connects again.
-    Refused { build: String, reason: String },
-    /// The transfer of `build` failed and was discarded. Not sent again on this connection;
-    /// cleared when the machine connects again.
-    Broken { build: String, reason: String },
-    /// `build` arrived complete and checked, and the helper installs it at a quiet moment.
-    /// Cleared once the helper reports `build` at a login (as its running build, or as a
-    /// failed update).
-    Installing { build: String },
-}
-
-/// How a [`Client`] sends builds.
-#[derive(Clone, Debug)]
-pub struct ClientOptions {
-    /// The exe this program runs from (the app passes `current_exe()`); `None` offers only
-    /// the local helper's exe.
-    pub own_exe: Option<PathBuf>,
-    /// This computer's name: the machine whose helper reports this hostname (ignoring case) is
-    /// the local one, and the exe it runs from is offered too. Empty: no machine is local.
-    pub computer_name: String,
-    /// How often the files that can be offered are read again ([`RESCAN`]).
-    pub rescan: Duration,
-    /// How long to wait before offering again to a helper that was busy ([`BUSY_RETRY`]).
-    pub busy_retry: Duration,
-    /// The keys a build's release manifest must be signed by before it is offered
-    /// ([`Keys::publisher`], the keys compiled in; tests set their own).
-    pub publisher_keys: Keys,
-}
-
-impl Default for ClientOptions {
-    /// Offers nothing: no own exe and no local machine.
-    fn default() -> ClientOptions {
-        ClientOptions {
-            own_exe: None,
-            computer_name: String::new(),
-            rescan: RESCAN,
-            busy_retry: BUSY_RETRY,
-            publisher_keys: Keys::publisher(),
-        }
-    }
 }
 
 impl MachineState {
@@ -343,7 +282,6 @@ impl MachineState {
             projects: Vec::new(),
             outcomes: HashMap::new(),
             helper: HelperBuild::default(),
-            update: UpdateNote::None,
             machine_id: None,
             via: None,
             last_address: None,
@@ -417,30 +355,14 @@ impl Client {
     }
 
     /// Starts connecting to every machine. `wake` is called from a network thread after every
-    /// change to a machine's state (the app passes `egui::Context::request_repaint`). Sends no
-    /// builds (see [`Client::new_with`]).
+    /// change to a machine's state (the app passes `egui::Context::request_repaint`).
     pub fn new(machines: Vec<MachineConfig>, wake: Arc<dyn Fn() + Send + Sync>) -> Client {
-        Client::new_with(machines, wake, ClientOptions::default())
-    }
-
-    /// Like [`Client::new`], and sends the builds `options` lead to (see [`update`]).
-    pub fn new_with(
-        machines: Vec<MachineConfig>,
-        wake: Arc<dyn Fn() + Send + Sync>,
-        options: ClientOptions,
-    ) -> Client {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("vilicus-client")
             .enable_all()
             .build()
             .expect("starting the client's runtime");
-        let offers = update::Offers::with_keys(
-            options.own_exe.clone(),
-            options.rescan,
-            options.publisher_keys.clone(),
-        );
-        runtime.spawn(update::scan(offers.clone()));
         let states: Vec<_> = machines
             .into_iter()
             .map(|config| Arc::new(Mutex::new(MachineState::new(config))))
@@ -451,19 +373,11 @@ impl Client {
             .into_iter()
             .map(|state| {
                 let (commands, rx) = mpsc::unbounded_channel();
-                let sender = update::Sender::new(
-                    state.clone(),
-                    wake.clone(),
-                    offers.clone(),
-                    options.computer_name.clone(),
-                    options.busy_retry,
-                );
                 runtime.spawn(connection::run(
                     state.clone(),
                     all.clone(),
                     wake.clone(),
                     rx,
-                    sender,
                 ));
                 Machine { state, commands }
             })
@@ -975,6 +889,7 @@ impl Drop for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     const TOKEN: &str = "s3cr3t-token-value";
     const RELAY_TOKEN: &str = "l0cal-relay-token";

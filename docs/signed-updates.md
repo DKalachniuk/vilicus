@@ -1,36 +1,31 @@
 # Signed updates
 
-A background part installs an update only if a **release manifest signed by the publisher**
-names exactly that file. The manifest is plain JSON, and the same text works however the file
-arrives. A window sends it with the file today, and downloads from GitHub Releases can
-check the same `vilicus-release.json`.
-
-The published mark inside an exe is just text. Anyone can build
-an exe that carries it. Before signing, any machine allowed to send an update could install any
-code it built. Now it can only pass on builds the publisher signed.
+Each Windows background part checks GitHub Releases independently. The publisher signs the
+executable's identity and contents in `vilicus-release.json`. A published mark alone cannot
+authorize an update.
 
 ## What is checked
 
-When a window offers a file (`update_begin`), the background part checks all of this before it
-writes a byte:
+1. Download [the latest stable release manifest](https://github.com/drussilla/vilicus/releases/latest/download/vilicus-release.json)
+   over HTTPS. Verify the signature against the publisher keys compiled into the running
+   build (`crates/release/publisher-keys.txt`). With no keys or no running build ID, skip checks.
+2. Require a newer build ID that has never failed here and a Windows entry for this processor
+   named `vilicus.exe`. The ID comes from the signed manifest, independent of the Git tag.
+3. Download `vilicus-<build>-windows-<arch>.zip` from the same latest release endpoint.
+   Both the ZIP and the executable have a 200 MiB limit. Only the root `vilicus.exe` is read.
+   It goes into a temporary file next to the running executable.
+4. Check the file's actual size, SHA-256 and embedded build ID against the signed manifest.
+   Check its published mark and processor type, then recheck eligibility. If the latest
+   release changes between requests, a missing or mismatched file fails the check.
+5. [Install at a quiet moment](installation.md#updates). Keep the manifest next to the new
+   executable. A rollback may leave a stale manifest beside the restored executable.
+   The next check always fetches a fresh copy from GitHub.
 
-1. The offer carries a manifest. Offers from windows older than signed updates carry none and
-   are refused.
-2. The manifest is signed by one of the publisher keys compiled into the **running** build
-   (`crates/release/publisher-keys.txt`). A build with no key compiled in takes no updates.
-3. The manifest is well formed (format 1, a valid build id, known platforms, lowercase SHA-256,
-   one file per platform).
-4. The manifest names a Windows file for this machine's processor type, for the offered build,
-   with the offered size and SHA-256.
+## Moving from machine-to-machine updates
 
-After the last piece arrives, the existing checks run as before: size, hash, build id, published
-mark, processor type, newer than the running build and not failed here before. The file's
-measured size and hash are then checked against the manifest a second time. Install, the
-watcher and rollback are unchanged.
-
-A window offers a file only when a manifest next to it (`vilicus-release.json` in the same
-folder) is signed by a key the window trusts, names that build and processor type, and matches
-the file's size and hash. Otherwise it looks for the next-newest candidate.
+Install a build with GitHub checks once on each Windows machine. Older background parts keep
+their previous behavior until replaced. New windows never offer builds and new helpers
+reject legacy update messages. The wire definitions remain available for compatibility.
 
 ## Format
 
@@ -124,6 +119,9 @@ Check any manifest by hand:
 cargo run -p vilicus-release -- verify dist\x64\vilicus-release.json --file windows/x64=dist\x64\vilicus.exe
 ```
 
+Publish the standalone manifest and both Windows ZIPs as assets of the stable GitHub
+Release. A workflow artifact or a local build alone will not reach running helpers.
+
 ### Rotating or revoking a key
 
 - **Rotating:** add the new public key next to the old one and publish a build signed with the
@@ -133,39 +131,13 @@ cargo run -p vilicus-release -- verify dist\x64\vilicus-release.json --file wind
   build signed with a remaining key. Machines still running a build that trusts the leaked key
   accept builds signed with it until they update.
 
-## Moving to signed updates
-
-Moving from builds that don't check signatures:
-
-- **Older background parts** don't know the `manifest` field. They ignore it and install as
-  before, so a newer window can still update them. After that update they check signatures.
-- **Older windows** send no manifest. Newer background parts refuse their offers with a reason
-  that says so.
-- **Newer windows** offer only signed builds, also to older background parts.
-- **The first signed build** has to reach each machine either from a newer window or by hand.
-  After that, updates are signed end to end.
-- **A build with no publisher key compiled in** (an empty `publisher-keys.txt`) refuses every
-  update. Its window offers nothing.
-
-## Install and rollback
-
-- **After an install,** the background part writes the manifest it received next to the
-  installed exe. This computer's window can then pass the build on.
-- **If the update fails and is rolled back,** the watcher puts the last good exe back. The
-  failed build's manifest stays next to it, but it names another build, so windows don't offer
-  the restored exe on its strength. The next install replaces the manifest.
-- **A manifest that can't be written** is logged. The build still runs; it just isn't offered
-  from that machine.
-
 ## Code and tests
 
 - **The format, signing and verification:** `crates/release`, with unit tests and the
   `vilicus-release` tool. `tests/cli.rs` covers publishing with test keys.
-- **Receiving:** `crates/helper/src/update.rs`. `crates/helper/tests/receiving.rs` covers
-  accepting, every refusal, the build without keys, the manifest kept after an install, and
-  rollback.
-- **Sending:** `crates/client/src/update.rs`. `crates/client/tests/sending.rs` covers what a
-  window offers.
+- **Release checks and installation** live in `crates/helper/src/update.rs`.
+  `crates/helper/tests/receiving.rs` exercises in-memory releases, refusal of peer offers,
+  quiet installation, watcher hand-over and rollback in temporary folders.
 - **Across versions:** `crates/protocol` tests that `update_begin` with and without a manifest
   is read across versions.
 - **Test keys:** tests use only fixed test keys (`vilicus_release::testing`), never the

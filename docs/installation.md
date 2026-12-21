@@ -40,10 +40,8 @@ Publishers with a [signing key](signed-updates.md) can build both architectures 
 toolchain). It writes `dist\arm64\` and `dist\x64\`, each with `vilicus.exe`, the Vilicus license and the Cascadia and xterm.js notices, and prints
 each exe's PE machine (`0xAA64` = ARM64, `0x8664` = x64) and checks that the copied exe carries the build's stamp.
 On an x64 PC it builds x64 only. Every build gets a build id (UTC time and commit); `-Publish` marks it as
-published and needs a clean tree (commit first). Published builds spread by themselves, see
-[Updates](#updates): every open window sends the newest published build to the machines it is connected
-to. Copy the folder that matches each PC to every PC where you want to run agents or see them once;
-after that the updater does it.
+published and needs a clean tree (commit first). For [automatic updates](#updates), publish the
+signed manifest and packages on GitHub Releases. Building locally leaves the files in `dist`.
 
 The desktop and web terminals bundle Cascadia Mono NF with Nerd Font icons. No font installation
 is needed. The bundled files are from [Cascadia Code v2407.24](https://github.com/microsoft/cascadia-code/releases/tag/v2407.24)
@@ -66,9 +64,8 @@ closes, and also after Quit (each in its own host process).
 
 1. **Copy `vilicus.exe`** to the machine, for example to `%LOCALAPPDATA%\Programs\vilicus\`, and run
    it from the place it should stay: the logon entry points at that path. Use a folder you can write
-   to: an update is written next to the exe, and `C:\Program Files` refuses it (the window shows
-   "update to … refused: can't write next to …"). Only one window
-   opens per computer; running it again brings that window forward.
+   to. Updates need to write next to the exe, which usually requires administrator rights in
+   `C:\Program Files`. Running the app again brings the existing window forward.
 2. **The first run** adds the logon entry (the value `Vilicus` in
    `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, no administrator rights needed) and
    starts the background part. A tray icon appears; closing the window leaves it running.
@@ -198,31 +195,22 @@ machines outside the network) are not, so rely on the VPN for those and keep tok
 
 ## Updates
 
-Published builds spread by themselves. Build with `.\scripts\build-release.ps1 -Publish
--SigningKeyFile <publisher key>` on the build machine and leave a window open that is connected
-to the other machines: it sends the newest published build for each machine's processor type to
-every background part that is older.
+On Windows, each background part checks the [latest stable GitHub Release](https://github.com/drussilla/vilicus/releases/latest)
+at startup and every six hours. It can update while the window is closed and the other machines
+are offline. Each PC needs HTTPS access to GitHub and its release asset servers. If a check or
+download fails, Vilicus logs the error and tries again at the next check.
 
-- **Signed:** a build is offered and installed only with a release manifest signed by the
-  publisher (`vilicus-release.json` next to the exe, written by `-Publish`). A background part
-  refuses anything else before the transfer starts. The key setup, the format and the move from
-  unsigned builds are in [signed updates](signed-updates.md).
-
-- **Which build:** hover a machine's row in the sidebar to see its build (the build id is the UTC
-  time and commit, with `-dirty` for uncommitted changes). The window offers the newest published
-  build it can find: its own exe, the exe of the background part on this PC, and
-  `dist\<other arch>\vilicus.exe` next to them. Builds without an id (`cargo build`, `cargo run`)
-  and builds that were not published are never offered, and a background part without an id
-  never accepts one.
-- **Who gets it:** only background parts that support updates (one that doesn't keeps working as
-  before; update it by hand once), of the same processor type, with an older build, and not a
-  build that failed there before. The window updates the background parts it is connected to: this
-  computer's, the network's members and the machines in `machines.toml`.
-- **What you see:** notes under the machine's row: `sending build … (N %)`, `installing build …`,
-  `update to … refused: …` (for example the folder isn't writable) and `update to … failed: …`.
-  The file goes in pieces of 256 KiB, each acknowledged, and is checked before it is installed.
-  The background part installs at a quiet moment: 30 seconds with no input to any session. The
-  old exe stays next to it as `vilicus-old-<time>.exe` until nothing runs from it any more.
+- **Eligibility** depends on the build ID shown when you hover over a machine in the sidebar.
+  The background part skips older and equal builds and builds that failed on this PC.
+  Development builds without an ID (`cargo build`, `cargo run`) skip checks. Linux updates
+  remain manual.
+- **Downloads** start with the [signed release manifest](signed-updates.md). After verifying
+  the publisher's signature, Vilicus downloads the ZIP for its processor type and checks
+  the executable against the manifest.
+- **Installation** starts after 30 seconds with no input to any session. The old exe stays
+  next to the new one as `vilicus-old-<time>.exe` until nothing runs from it any more.
+- **Upgrading from a version that relied on other machines** requires installing a release
+  with GitHub checks on each PC once. Windows no longer send executables to connected machines.
 - **Restart:** when the background part on this PC runs a newer build than the window, the window
   shows `Vilicus was updated` with a **Restart** button; it closes and starts the new one.
 - **Trial and rollback:** the new background part has 10 minutes to prove itself. It must come up
@@ -230,7 +218,7 @@ every background part that is older.
   within those 30 seconds (whatever its exit code, 0 included), or exits with an error or crashes
   later in the trial, the old one is restored and started again, the new exe is renamed
   `vilicus-failed-<time>.exe`, and the build is noted in `%APPDATA%\vilicus\update-failed.toml`.
-  Windows then show `update to … failed: …` and don't send that build to that machine again.
+  The sidebar shows `update to … failed: …` and the background part skips that build.
   Delete the file (or the entry) to allow it. Once it is up, a normal Quit (exit code 0) doesn't
   count as a failure: nothing is rolled back or recorded.
 - **`vilicus build-info [FILE]`:** prints the build id, `published` or `not published`, and the
