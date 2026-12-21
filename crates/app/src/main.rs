@@ -125,8 +125,16 @@ fn allow_foreground() {
     }
 }
 
-/// Sets up logon start and the background part and detects the first desktop launch.
-fn prepare_background() -> (Vec<String>, bool) {
+#[derive(Default)]
+struct Launch {
+    notes: Vec<String>,
+    first_launch: bool,
+    launcher: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+/// Finish token creation and logon migration before either side reads the
+/// configuration. The short-lived launcher can run alongside window creation.
+fn prepare_background() -> Launch {
     let mut notes = Vec::new();
     let mut first_launch = !config::machines_file().exists();
     // Before the background part starts, so This PC in machines.toml gets the token on the
@@ -141,10 +149,12 @@ fn prepare_background() -> (Vec<String>, bool) {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
-            return (
-                vec![format!("Couldn't find vilicus.exe: {e}")],
+            notes.push(format!("Couldn't find vilicus.exe: {e}"));
+            return Launch {
+                notes,
                 first_launch,
-            );
+                launcher: None,
+            };
         }
     };
     // Also moves an old helper's entry and its options, before the background part reads them.
@@ -154,6 +164,7 @@ fn prepare_background() -> (Vec<String>, bool) {
         Ok(_) => {}
         Err(e) => notes.push(format!("Couldn't set up start at logon: {e}")),
     }
+    let mut launcher = None;
     if let Startup::Open {
         start_background,
         old_helper,
@@ -161,14 +172,24 @@ fn prepare_background() -> (Vec<String>, bool) {
     {
         // Through `spawn-background`: outside this window's process tree, so ending the window
         // (or its process tree) leaves the agents running.
-        if start_background && let Err(e) = autostart::start_background(&exe) {
-            notes.push(format!("Couldn't start the background part: {e}"));
+        if start_background {
+            match std::thread::Builder::new()
+                .name("background-launch".into())
+                .spawn(move || autostart::start_background(&exe))
+            {
+                Ok(handle) => launcher = Some(handle),
+                Err(e) => notes.push(format!("Couldn't start the background part: {e}")),
+            }
         }
         if old_helper {
             notes.push(OLD_HELPER_NOTE.to_owned());
         }
     }
-    (notes, first_launch)
+    Launch {
+        notes,
+        first_launch,
+        launcher,
+    }
 }
 
 /// What `run_window` does once the window has closed.
@@ -218,7 +239,14 @@ fn run_onboarding_test() -> Result<(), Box<dyn std::error::Error>> {
         .prefix("vilicus-onboarding-")
         .tempdir()?;
     let _instance = vilicus_helper::onboarding_test::Instance::start(dir.path())?;
-    open_window(Vec::new(), true, Arc::default(), Arc::default())?;
+    open_window(
+        Launch {
+            first_launch: true,
+            ..Default::default()
+        },
+        Arc::default(),
+        Arc::default(),
+    )?;
     Ok(())
 }
 
@@ -242,10 +270,10 @@ fn run_window() -> eframe::Result<()> {
         // Can't tell: better a second window than none.
         Err(_) => None,
     };
-    let (notes, first_launch) = prepare_background();
+    let launch = prepare_background();
     let quitting = Arc::new(AtomicBool::new(false));
     let restart = Arc::new(Mutex::new(None));
-    let result = open_window(notes, first_launch, quitting.clone(), restart.clone());
+    let result = open_window(launch, quitting.clone(), restart.clone());
     let target = restart.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut next = after_close(quitting.load(Ordering::SeqCst), target);
     if let AfterClose::Restart(exe) = &next {
@@ -263,8 +291,7 @@ fn run_window() -> eframe::Result<()> {
 }
 
 fn open_window(
-    notes: Vec<String>,
-    first_launch: bool,
+    launch: Launch,
     quitting: Arc<AtomicBool>,
     restart: Arc<Mutex<Option<PathBuf>>>,
 ) -> eframe::Result<()> {
@@ -296,13 +323,7 @@ fn open_window(
             if let Some(window) = cc.winit_window() {
                 window.set_fullscreen(None);
             }
-            Ok(Box::new(app::App::new(
-                cc,
-                notes,
-                first_launch,
-                quitting,
-                restart,
-            )))
+            Ok(Box::new(app::App::new(cc, launch, quitting, restart)))
         }),
     )
 }
