@@ -181,7 +181,7 @@ type SavedForms = HashMap<String, (String, String)>;
 pub struct App {
     onboarding: Option<crate::onboarding::Onboarding>,
     performance: Performance,
-    web_ui: crate::web_ui::Dialog,
+    settings: crate::settings::Settings,
     downloads: crate::downloads::Downloads,
     client: Option<Client>,
     config_error: Option<String>,
@@ -287,7 +287,7 @@ fn note_signal(
         Signal::ShowWindow => show.store(true, Ordering::SeqCst),
         Signal::ShowFeed => show_feed.store(true, Ordering::SeqCst),
         Signal::Quit => quitting.store(true, Ordering::SeqCst),
-        Signal::WindowClosed | Signal::Up => {}
+        Signal::WindowClosed | Signal::Up | Signal::CheckUpdates => {}
     }
     signal != Signal::Quit
 }
@@ -376,7 +376,7 @@ impl App {
         let mut app = App {
             onboarding,
             performance: Performance::new(cc.egui_ctx.clone(), computer_name()),
-            web_ui: Default::default(),
+            settings: Default::default(),
             downloads: Default::default(),
             client: None,
             config_error: None,
@@ -1216,10 +1216,10 @@ impl App {
         let names_were_hidden = self.sidebar.hide_project_names;
         sidebar::panel(folded, ui.available_width()).show(ui, |ui| {
             if vilicus_helper::onboarding_test::directory().is_none() {
-                egui::Panel::bottom("web ui status")
+                egui::Panel::bottom("settings")
                     .resizable(false)
                     .frame(Frame::new())
-                    .show(ui, |ui| self.web_ui.button(ui, &web_status, folded));
+                    .show(ui, |ui| self.settings.launcher(ui, folded, &web_status));
             }
             action = if folded {
                 sidebar::show_rail(ui, &tree, &machines, &mut self.sidebar, shown)
@@ -1235,7 +1235,17 @@ impl App {
                 )
             };
         });
-        self.web_ui.show(ui.ctx(), &web_status);
+        // Also block terminal input on the frame that dismisses the modal.
+        let settings_open = self.settings.open;
+        if self.settings.show(
+            ui.ctx(),
+            &web_status,
+            &mut self.sidebar.hide_project_names,
+            self.build.as_ref(),
+            restart.is_some(),
+        ) {
+            action = Some(SidebarAction::Restart);
+        }
         if self.sidebar.hide_project_names != names_were_hidden
             && let Err(e) = vilicus_helper::config::set_project_names_hidden(
                 &vilicus_helper::config::hidden_names_file(),
@@ -1561,7 +1571,7 @@ impl App {
                 && self.confirm_close.is_none()
                 && !self.projects.is_open()
                 && !self.performance.open
-                && !self.web_ui.open;
+                && !settings_open;
             if let Some(path) = term.open_file
                 && let Some(info) = &sel.info
             {

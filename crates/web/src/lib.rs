@@ -326,6 +326,10 @@ async fn serve(listen: SocketAddr, dir: &Path, web_dir: &Path, ready: impl FnOnc
     let listener = TcpListener::bind(listen).context("Binding the web gateway")?;
     listener.set_nonblocking(true)?;
     let fleet = Fleet::start(dir)?;
+    #[allow(
+        deprecated,
+        reason = "keep the existing ring provider for cross builds"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (tls, fingerprint) = pairing::tls(web_dir, listen).await?;
     let card = web_dir.join(card_name(listen));

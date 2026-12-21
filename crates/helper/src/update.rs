@@ -105,11 +105,22 @@ pub(crate) fn start(hub: Arc<Hub>) {
     let started = thread::Builder::new()
         .name("release-check".into())
         .spawn(move || {
+            use crate::signal::{Signal, Waiter};
+            // An auto-reset event coalesces requests while the same worker is busy.
+            let wake = Waiter::new(&[Signal::CheckUpdates]).inspect_err(|e| {
+                log::line(format!("update: manual check unavailable: {e}"));
+            });
+            let interval = Duration::from_secs(6 * 60 * 60);
             loop {
-                if let Err(e) = check_release(&hub, download) {
+                if let Err(e) = check_release(&hub, |name, limit| download(name, limit, 300)) {
                     log::line(format!("update: GitHub release check failed: {e:#}"));
                 }
-                thread::sleep(Duration::from_secs(6 * 60 * 60));
+                match &wake {
+                    Ok(waiter) => {
+                        waiter.wait(Some(interval));
+                    }
+                    Err(_) => thread::sleep(interval),
+                }
             }
         });
     if let Err(e) = started {
@@ -120,21 +131,39 @@ pub(crate) fn start(hub: Arc<Hub>) {
 /// GitHub resolves this path to the latest published stable release. Asset names are
 /// fixed or derived from the verified build id and our own architecture. If a release
 /// changes during a download, a missing or mismatched asset fails the check.
-#[cfg(windows)]
-fn download(name: &str, limit: u64) -> anyhow::Result<Vec<u8>> {
+fn download(name: &str, limit: u64, timeout_secs: u64) -> anyhow::Result<Vec<u8>> {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     const LATEST: &str = "https://github.com/drussilla/vilicus/releases/latest/download";
-    let agent = ureq::Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
+    #[cfg(windows)]
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier);
+    #[cfg(unix)]
+    let roots = {
+        let native = rustls_native_certs::load_native_certs();
+        ensure!(!native.certs.is_empty(), "No system TLS certificates found");
+        RootCerts::from(
+            native
+                .certs
+                .iter()
+                .map(|cert| ureq::tls::Certificate::from_der(cert).to_owned()),
         )
+    };
+    #[cfg(unix)]
+    #[allow(
+        deprecated,
+        reason = "use the same ring provider as the web gateway for cross builds"
+    )]
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(roots)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()));
+    let agent = ureq::Agent::config_builder()
+        .tls_config(tls.build())
         .https_only(true)
         .max_redirects(5)
         .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(300)))
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .user_agent("Vilicus")
         .build()
         .new_agent();
@@ -145,6 +174,41 @@ fn download(name: &str, limit: u64) -> anyhow::Result<Vec<u8>> {
         .with_config()
         .limit(limit)
         .read_to_vec()?)
+}
+
+/// Read-only check for desktop Settings. The background worker always verifies
+/// the release again before installing. The window never supplies a URL or file.
+pub fn latest_build() -> anyhow::Result<BuildId> {
+    let (_, manifest, build) =
+        fetch_manifest(&Keys::publisher(), |name, limit| download(name, limit, 30))?;
+    let os = if cfg!(windows) {
+        WINDOWS
+    } else {
+        vilicus_release::LINUX
+    };
+    ensure!(
+        manifest.entry(os, Arch::current()).is_some(),
+        "No release for this platform"
+    );
+    Ok(build)
+}
+
+fn fetch_manifest(
+    keys: &Keys,
+    mut fetch: impl FnMut(&str, u64) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<(String, Manifest, BuildId)> {
+    let text = String::from_utf8(
+        fetch(
+            vilicus_release::FILE_NAME,
+            vilicus_release::MAX_ENVELOPE as u64,
+        )
+        .context("downloading the release manifest")?,
+    )?;
+    let manifest = vilicus_release::verify(&text, keys)
+        .map_err(anyhow::Error::msg)?
+        .manifest;
+    let build = BuildId::parse(&manifest.build).context("invalid release build id")?;
+    Ok((text, manifest, build))
 }
 
 /// One blocking check. Fetch the small signed manifest first. Only the matching
@@ -163,17 +227,7 @@ pub fn check_release(
         return Ok(());
     }
 
-    let text = String::from_utf8(
-        fetch(
-            vilicus_release::FILE_NAME,
-            vilicus_release::MAX_ENVELOPE as u64,
-        )
-        .context("downloading the release manifest")?,
-    )?;
-    let manifest = vilicus_release::verify(&text, &cfg.keys)
-        .map_err(anyhow::Error::msg)?
-        .manifest;
-    let build = BuildId::parse(&manifest.build).context("invalid release build id")?;
+    let (text, manifest, build) = fetch_manifest(&cfg.keys, &mut fetch)?;
     if unwanted(cfg, &running.id, &build).is_some() {
         return Ok(());
     }
