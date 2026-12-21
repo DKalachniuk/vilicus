@@ -5337,6 +5337,7 @@ dependencies = [
  "vilicus-web",
  "windows",
  "windows-sys 0.61.2",
+ "winresource",
 ]
 
 [[package]]
@@ -5374,6 +5375,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "if-addrs",
+ "image",
  "libc",
  "portable-pty",
  "serde",
@@ -5475,6 +5477,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tower",
  "vilicus-client",
  "vilicus-helper",
  "vilicus-protocol",
@@ -6242,6 +6245,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "80d0f4e272c85def139476380b12f9ac60926689dd2e01d4923222f40580869d"
 dependencies = [
  "winapi",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "version_check",
 ]
 
 [[package]]

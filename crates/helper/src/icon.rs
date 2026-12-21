@@ -1,4 +1,8 @@
-//! The app icon, drawn in code so there is no image asset or resource compiler to carry.
+//! The app icon. Run `cargo run -p vilicus-helper --example export_icons` after changing
+//! the design to refresh the executable and web assets. Keep the SVG in sync as well.
+
+/// Scalable version for desktop entries, browser tabs and the offline pairing card.
+pub const SVG: &str = include_str!("../../../assets/icons/vilicus.svg");
 
 const ACCENT: [f32; 3] = [124.0, 108.0, 242.0];
 const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
