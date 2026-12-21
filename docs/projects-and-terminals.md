@@ -18,6 +18,16 @@ yourself: the helper never does. A project session that can't get its environmen
 start, and neither does one whose `.envrc` loads no variables (as a denied one may); the app
 shows why. Plain sessions (**+ Shell**) never run direnv.
 
+On a busy machine, Vilicus gives the project's `direnv export json` up to 90 seconds.
+Each start loads the environment once. The helper keeps up to 2 MiB of export data
+and the last 16 KiB of diagnostics. An oversized export fails the start.
+
+Each helper runs up to two client-requested starts with **Load direnv** at once.
+Four more can wait up to 10 seconds for a slot. If the queue is full or the wait
+expires, try again after another start finishes. Plain shells and projects without
+direnv skip this queue. See [machine action logs](terminal-performance.md#machine-action-logs)
+to check where a slow start spent its time.
+
 Two optional keys in `%APPDATA%\vilicus\helper.toml` tell the helper where to find them:
 
 ```toml
