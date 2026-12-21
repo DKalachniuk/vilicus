@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use tokio::sync::broadcast;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use uuid::Uuid;
 use vilicus_protocol::{HISTORY_LINES, SessionInfo, SessionStatus};
 use vilicus_term::{Frozen, Screen};
@@ -23,6 +23,9 @@ use crate::{
 };
 
 const STREAM_CAPACITY: usize = 1024;
+/// A host may have this many PTY chunks in flight across all forwarding
+/// queues together. Each is at most one read plus the chunker's held tail.
+const OUTPUT_SLOTS: usize = 64;
 /// Larger sizes are clamped: the screen model allocates every cell up front, and ConPTY sizes
 /// are `i16`, so one absurd request could otherwise exhaust memory and abort the helper.
 const MAX_COLS: u16 = 1000;
@@ -75,6 +78,45 @@ pub enum TapItem {
     },
 }
 
+pub(crate) type HostTapItem = (TapItem, Option<OwnedSemaphorePermit>);
+
+/// Only the host forwards the tap over a pipe. Its reader reserves a slot
+/// before touching the screen. Snapshots and resizes never need a slot.
+enum Tap {
+    Local(mpsc::Sender<TapItem>),
+    Host {
+        tx: mpsc::Sender<HostTapItem>,
+        slots: Arc<Semaphore>,
+        runtime: tokio::runtime::Handle,
+    },
+}
+
+impl Tap {
+    fn send(&self, item: TapItem, slot: Option<OwnedSemaphorePermit>) {
+        match self {
+            Self::Local(tx) => {
+                let _ = tx.send(item);
+            }
+            Self::Host { tx, .. } => {
+                let _ = tx.send((item, slot));
+            }
+        }
+    }
+
+    /// Only called on the dedicated PTY reader thread. A stopped host closes
+    /// the semaphore so that dropping the console can drain the last output.
+    fn reserve_output(&self) -> Option<OwnedSemaphorePermit> {
+        let Self::Host { slots, runtime, .. } = self else {
+            return None;
+        };
+        slots
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .or_else(|| runtime.block_on(slots.clone().acquire_owned()).ok())
+    }
+}
+
 /// A viewer's start: the screen as it was when `rx` subscribed, so the stream continues
 /// exactly where the snapshot ends.
 pub struct Attachment {
@@ -107,8 +149,8 @@ struct Shared {
     tx: broadcast::Sender<StreamItem>,
     status: Mutex<SessionStatus>,
     busy: Mutex<Option<bool>>,
-    /// Fed under the screen lock together with `tx`, never bounded, so it loses nothing.
-    tap: Option<mpsc::Sender<TapItem>>,
+    /// Fed under the screen lock together with `tx`. Sending never blocks.
+    tap: Option<Tap>,
 }
 
 pub struct Session {
@@ -144,13 +186,29 @@ impl Session {
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> anyhow::Result<(Arc<Session>, mpsc::Receiver<TapItem>)> {
         let (tap, rx) = mpsc::channel();
+        Ok((
+            Self::spawn_inner(spec, on_change, Some(Tap::Local(tap)))?,
+            rx,
+        ))
+    }
+
+    pub(crate) fn spawn_for_host(
+        spec: SpawnSpec,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> anyhow::Result<(Arc<Session>, mpsc::Receiver<HostTapItem>)> {
+        let (tx, rx) = mpsc::channel();
+        let tap = Tap::Host {
+            tx,
+            slots: Arc::new(Semaphore::new(OUTPUT_SLOTS)),
+            runtime: tokio::runtime::Handle::current(),
+        };
         Ok((Self::spawn_inner(spec, on_change, Some(tap))?, rx))
     }
 
     fn spawn_inner(
         spec: SpawnSpec,
         on_change: Arc<dyn Fn() + Send + Sync>,
-        tap: Option<mpsc::Sender<TapItem>>,
+        tap: Option<Tap>,
     ) -> anyhow::Result<Arc<Session>> {
         let cwd = match spec.cwd.filter(|c| !c.trim().is_empty()) {
             Some(dir) if Path::new(&dir).is_dir() => dir,
@@ -362,10 +420,13 @@ impl Session {
             return;
         };
         let screen = lock(&self.shared.screen);
-        let _ = tap.send(TapItem::Snapshot {
-            request,
-            frozen: screen.freeze(),
-        });
+        tap.send(
+            TapItem::Snapshot {
+                request,
+                frozen: screen.freeze(),
+            },
+            None,
+        );
     }
 
     /// Kills the shell and everything it started.
@@ -405,7 +466,15 @@ impl Session {
         // Fails only when nobody is watching.
         let _ = self.shared.tx.send(StreamItem::Resized { cols, rows });
         if let Some(tap) = &self.shared.tap {
-            let _ = tap.send(TapItem::Resized { cols, rows });
+            tap.send(TapItem::Resized { cols, rows }, None);
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(Tap::Host { slots, .. }) = &self.shared.tap {
+            slots.close();
         }
     }
 }
@@ -424,6 +493,7 @@ fn read_output(
         if chunk.is_empty() {
             return;
         }
+        let slot = shared.tap.as_ref().and_then(Tap::reserve_output);
         let title_changed = {
             let mut screen = lock(&shared.screen);
             // ConPTY blocks the shell until its cursor-position query is answered. The reply
@@ -435,7 +505,7 @@ fn read_output(
             let data: Arc<[u8]> = Arc::from(chunk);
             if let Some(tap) = &shared.tap {
                 // Fails only when the receiver is gone, which doesn't concern the session.
-                let _ = tap.send(TapItem::Output(data.clone()));
+                tap.send(TapItem::Output(data.clone()), slot);
             }
             // Fails only when nobody is watching.
             let _ = shared.tx.send(StreamItem::Output(data));
@@ -529,6 +599,73 @@ fn pty_size(cols: u16, rows: u16) -> PtySize {
         cols,
         pixel_width: 0,
         pixel_height: 0,
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use std::time::Duration;
+
+    struct Chunks(u8, mpsc::Sender<u8>);
+
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 > b'C' {
+                return Ok(0);
+            }
+            buf[0] = self.0;
+            self.0 += 1;
+            let _ = self.1.send(buf[0]);
+            Ok(1)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_output_queue_waits_outside_the_screen_lock_and_resumes_in_order() {
+        let slots = Arc::new(Semaphore::new(2));
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            screen: Mutex::new(Screen::new(80, 24, 0)),
+            tx: broadcast::channel(1).0,
+            status: Mutex::new(SessionStatus::Running),
+            busy: Mutex::new(None),
+            tap: Some(Tap::Host {
+                tx,
+                slots: slots.clone(),
+                runtime: tokio::runtime::Handle::current(),
+            }),
+        });
+        let (read, seen) = mpsc::channel();
+        let thread_state = shared.clone();
+        let worker = thread::spawn(move || {
+            read_output(
+                Box::new(Chunks(b'A', read)),
+                &thread_state,
+                &mpsc::channel().0,
+                &|| {},
+            );
+        });
+        for expected in b"ABC" {
+            assert_eq!(
+                seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+                *expected
+            );
+        }
+        assert_eq!(slots.available_permits(), 0);
+        let (first, slot) = rx.recv().unwrap();
+        assert!(matches!(first, TapItem::Output(bytes) if &*bytes == b"A"));
+        let (second, next) = rx.recv().unwrap();
+        assert!(matches!(second, TapItem::Output(bytes) if &*bytes == b"B"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(shared.screen.try_lock().unwrap().vt().contents(), "AB");
+        drop(slot);
+        let (last, end) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(last, TapItem::Output(bytes) if &*bytes == b"C"));
+        worker.join().unwrap();
+        drop((next, end));
+        assert_eq!(slots.available_permits(), 2);
+        assert_eq!(lock(&shared.screen).vt().contents(), "ABC");
     }
 }
 

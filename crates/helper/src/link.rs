@@ -196,7 +196,7 @@ impl HostLink {
                 false
             }
             HostMsg::Output { data } => {
-                self.broadcast(StreamItem::Output(data.into()));
+                self.broadcast(|| StreamItem::Output(data.into()));
                 false
             }
             HostMsg::Resized { cols, rows } => {
@@ -205,7 +205,7 @@ impl HostLink {
                     info.cols = cols;
                     info.rows = rows;
                 }
-                self.broadcast(StreamItem::Resized { cols, rows });
+                self.broadcast(|| StreamItem::Resized { cols, rows });
                 true
             }
             HostMsg::Snapshot {
@@ -258,10 +258,13 @@ impl HostLink {
         }
     }
 
-    fn broadcast(&self, item: StreamItem) {
-        if let Some(tx) = &lock(&self.stream).tx {
-            // Fails only when nobody is watching.
-            let _ = tx.send(item);
+    fn broadcast(&self, item: impl FnOnce() -> StreamItem) {
+        // Most sessions have no viewer. Avoid copying their output into an
+        // Arc. Snapshot subscription takes this same lock between frames.
+        if let Some(tx) = &lock(&self.stream).tx
+            && tx.receiver_count() > 0
+        {
+            let _ = tx.send(item());
         }
     }
 

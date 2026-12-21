@@ -492,6 +492,30 @@ async fn output_while_disconnected_reaches_the_screen() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_still_takes_close_when_the_helper_stops_reading_output() {
+    let mut t = Test::start("slow-reader");
+    let (mut link, _) = t.welcome().await;
+    start(
+        &mut link,
+        spec("$row = 'x' * 1024; for ($i=0; $i -lt 16384; $i++) { [Console]::WriteLine($row) }"),
+    )
+    .await;
+    link.until(
+        |msg| matches!(msg, HostMsg::Output { data } if data.windows(8).any(|s| s == b"xxxxxxxx")),
+    )
+    .await;
+    // Keep the pipe open but stop consuming bytes. The host's writer stalls,
+    // then the PTY fills up. The opposite direction must still work.
+    link.reader.abort();
+    let _ = (&mut link.reader).await;
+    sleep(Duration::from_millis(500)).await;
+    timeout(Duration::from_secs(5), link.send(&CtlMsg::Close))
+        .await
+        .expect("host takes close");
+    assert_eq!(t.ends_within(Duration::from_secs(10)).await, Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_snapshot_arrives_in_order_with_the_output() {
     const LAST: &str = "line 20000";
     const FIRST_REQUEST: u64 = 9;

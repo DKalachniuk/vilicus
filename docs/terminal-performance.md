@@ -1,5 +1,17 @@
 # Terminal performance baseline
 
+## Output during heavy builds
+
+A session host can have up to 64 terminal output chunks in transit to its helper.
+When the pipe falls behind, the console reader waits for space before locking the
+screen. A command that prints continuously can slow down while the helper catches
+up. The host still accepts keyboard, resize and snapshot requests.
+
+If a frame stalls for 30 seconds, the host closes the pipe and reconnects. The
+session keeps running. Viewers resynchronize from a fresh screen snapshot, subject
+to the usual scrollback limit. Existing sessions keep their original host until
+they finish, even after the helper updates.
+
 ## Diagnostics from a running window
 
 Click the **Performance** bar chart in the sidebar or folded rail on the PC whose
