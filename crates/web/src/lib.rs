@@ -35,6 +35,46 @@ struct Gateway {
 }
 type Shared = Arc<Gateway>;
 
+// Keep the bytes served to browsers and hashed for the offline cache together.
+const ICONS: &[(&str, &str, &[u8])] = &[
+    (
+        "/icon.svg",
+        "image/svg+xml",
+        vilicus_helper::icon::SVG.as_bytes(),
+    ),
+    (
+        "/favicon.ico",
+        "image/x-icon",
+        include_bytes!("../../../assets/icons/vilicus.ico"),
+    ),
+    (
+        "/apple-touch-icon.png",
+        "image/png",
+        include_bytes!("../../../assets/icons/vilicus-180.png"),
+    ),
+    (
+        "/icon-192.png",
+        "image/png",
+        include_bytes!("../../../assets/icons/vilicus-192.png"),
+    ),
+    (
+        "/icon-512.png",
+        "image/png",
+        include_bytes!("../../../assets/icons/vilicus-512.png"),
+    ),
+];
+
+fn icon_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    let mut routes = Router::new();
+    for &(path, mime, bytes) in ICONS {
+        routes = routes.route(
+            path,
+            get(move || async move { ([(header::CONTENT_TYPE, mime)], bytes) }),
+        );
+    }
+    routes
+}
+
 #[cfg(windows)]
 fn gateway_dirs() -> Result<(PathBuf, PathBuf)> {
     let dir =
@@ -328,9 +368,11 @@ async fn serve(listen: SocketAddr, dir: &Path, web_dir: &Path, ready: impl FnOnc
         include_bytes!("../static/vendor/xterm.css"),
         include_bytes!("../../../assets/fonts/CascadiaMonoNF-Regular.woff2"),
         include_bytes!("../static/manifest.webmanifest"),
-        include_bytes!("../static/icon.svg"),
     ] {
         digest.update(contents);
+    }
+    for &(_, _, bytes) in ICONS {
+        digest.update(bytes);
     }
     let worker = include_str!("../static/sw.js").replace(
         "vilicus-shell-v1",
@@ -345,6 +387,7 @@ async fn serve(listen: SocketAddr, dir: &Path, web_dir: &Path, ready: impl FnOnc
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticated));
     let app = Router::new()
         .merge(api)
+        .merge(icon_routes())
         .route("/api/login", post(login))
         .route("/api/challenge", get(challenge))
         .route("/api/enroll", post(enroll))
@@ -364,10 +407,6 @@ async fn serve(listen: SocketAddr, dir: &Path, web_dir: &Path, ready: impl FnOnc
                     include_str!("../static/manifest.webmanifest"),
                 )
             }),
-        )
-        .route(
-            "/icon.svg",
-            get(|| async { asset("image/svg+xml", include_str!("../static/icon.svg")) }),
         )
         .route(
             "/",
@@ -701,6 +740,49 @@ async fn session(
 #[cfg(test)]
 mod embedded_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn browser_and_home_screen_icons_are_served_and_cached() {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+
+        let routes = icon_routes::<()>();
+        let html = include_str!("../static/index.html");
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../static/manifest.webmanifest")).unwrap();
+        let shell = include_str!("../static/sw.js");
+        for &(path, mime, bytes) in ICONS {
+            let request = Request::get(path).body(Body::empty()).unwrap();
+            let response = routes.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+            assert_eq!(
+                to_bytes(response.into_body(), bytes.len()).await.unwrap(),
+                bytes
+            );
+            assert!(shell.contains(&format!("\"{path}\"")), "{path}");
+            let entry = manifest["icons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|icon| icon["src"] == path);
+            if let Some(icon) = entry {
+                assert_eq!(icon["type"], mime);
+            } else {
+                assert!(html.contains(&format!("href=\"{path}\"")), "{path}");
+            }
+            if mime == "image/png" {
+                assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+                let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+                let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+                if path == "/apple-touch-icon.png" {
+                    assert_eq!((width, height), (180, 180));
+                } else {
+                    assert_eq!(entry.unwrap()["sizes"], format!("{width}x{height}"));
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn browser_timings_accept_only_known_actions_and_bounded_durations() {

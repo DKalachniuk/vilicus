@@ -43,7 +43,7 @@ pub struct FolderListing {
     pub has_more: bool,
 }
 
-/// Feature name for receiving an update of the helper's own exe (`update_begin`, `update_piece`).
+/// Legacy peer update feature (`update_begin`, `update_piece`). No longer advertised.
 pub const FEATURE_UPDATE: &str = "update";
 /// Feature name for the machine network (`network` messages, secure connections).
 pub const FEATURE_NETWORK: &str = "network";
@@ -139,11 +139,10 @@ pub const FEATURE_CONTROLLER_SCHEDULER: &str = "controller_scheduler";
 pub const FEATURE_REMOTE_CONTROLLER_OFF: &str = "remote_controller_off";
 /// A window may request analysis of a structured desktop performance report.
 pub const FEATURE_PERFORMANCE_REPORT: &str = "performance_report";
-/// The raw bytes in one `update_piece` that senders use (the last piece of a file may be
+/// The raw bytes in one legacy `update_piece` (the last piece of a file may be
 /// shorter). 256 KiB is about 350 KB of base64, well inside the helper's message limit.
 pub const UPDATE_PIECE: usize = 256 * 1024;
-/// The largest update file: helpers refuse a larger offer, and apps neither offer nor read
-/// (for its stamp) a larger file.
+/// The size limit for release downloads, extracted executables and restart checks.
 pub const UPDATE_MAX_SIZE: u64 = 200 * 1024 * 1024;
 
 /// Correlates a client request with the helper's `spawned`, `error` or `ok` answer.

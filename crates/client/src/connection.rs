@@ -42,15 +42,13 @@ use tokio_tungstenite::{
 };
 use vilicus_protocol::{
     AgentProvider, ClientMsg, DesktopState, FEATURE_CODEX_CONTROLLERS, FEATURE_CODEX_SESSIONS,
-    FEATURE_CONTROLLERS, FEATURE_NETWORK, FEATURE_PROJECTS, FEATURE_UPDATE, HISTORY_LINES,
-    JoinProgress, PROTOCOL_VERSION, RequestId, ServerMsg, SessionInfo, Uuid, apply_session_changes,
+    FEATURE_CONTROLLERS, FEATURE_NETWORK, FEATURE_PROJECTS, HISTORY_LINES, JoinProgress,
+    PROTOCOL_VERSION, RequestId, ServerMsg, SessionInfo, Uuid, apply_session_changes,
 };
 use vilicus_secure::{Mode, NetworkKey, Opener, Sealer, SecureError, initiate};
 use vilicus_term::Screen;
 
-use crate::{
-    ConnState, HelperBuild, MachineConfig, MachineState, Outcome, RelayVia, Wake, lock, update,
-};
+use crate::{ConnState, HelperBuild, MachineConfig, MachineState, Outcome, RelayVia, Wake, lock};
 
 /// For connecting, the WebSocket handshake and the answer to `auth` together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,9 +81,8 @@ pub(crate) async fn run(
     machines: Machines,
     wake: Wake,
     commands: mpsc::UnboundedReceiver<Command>,
-    sender: update::Sender,
 ) {
-    let mut link = Link::new(state.clone(), wake, commands, sender);
+    let mut link = Link::new(state.clone(), wake, commands);
     let mut retry = FIRST_RETRY;
     loop {
         // The config as it is now: a rename or new addresses apply from here.
@@ -630,7 +627,6 @@ fn announced_features() -> Vec<String> {
         FEATURE_PROJECTS,
         vilicus_protocol::FEATURE_FOLDER_BROWSER,
         vilicus_protocol::FEATURE_PROJECT_FOLDERS,
-        FEATURE_UPDATE,
         FEATURE_NETWORK,
         FEATURE_CONTROLLERS,
         FEATURE_CODEX_SESSIONS,
@@ -794,8 +790,6 @@ struct Link {
     reattach: bool,
     /// Requests sent on this connection that the helper hasn't answered.
     pending: HashSet<RequestId>,
-    /// Sends builds to this machine's helper.
-    sender: update::Sender,
 }
 
 impl Link {
@@ -803,7 +797,6 @@ impl Link {
         state: Arc<Mutex<MachineState>>,
         wake: Wake,
         commands: mpsc::UnboundedReceiver<Command>,
-        sender: update::Sender,
     ) -> Link {
         let receiver_waiting = lock(&state).receiver_waiting.clone();
         Link {
@@ -816,7 +809,6 @@ impl Link {
             listed: Vec::new(),
             reattach: false,
             pending: HashSet::new(),
-            sender,
         }
     }
 
@@ -862,11 +854,9 @@ impl Link {
         self.reattach = true;
         // The connection starts with a full list.
         self.listed.clear();
-        self.sender.connected(&hostname, &helper);
         self.change(|s| {
             s.features = features;
             s.session_list_connection = None;
-            s.update = update::note_after_login(std::mem::take(&mut s.update), &helper);
             s.helper = helper;
             s.machine_id = machine_id;
             s.restore_offer = None;
@@ -895,8 +885,6 @@ impl Link {
     }
 
     fn disconnected(&mut self, reason: String) {
-        // Before the machine shows offline: a transfer never outlives its connection.
-        self.sender.disconnected();
         let conn = ConnState::Offline { reason };
         let pending = std::mem::take(&mut self.pending);
         self.change(|s| {
@@ -936,7 +924,6 @@ impl Link {
         let (sink, mut stream) = ws.split();
         // Writing on its own, so a helper that is slow to read never holds up its output.
         let (out, queue) = mpsc::unbounded_channel();
-        self.sender.online();
         let relay = async {
             // Any frame shows the helper is still there. After `PING_AFTER` of silence it
             // gets a ping, which tungstenite answers as long as the helper reads.
@@ -960,7 +947,6 @@ impl Link {
                         Some(cmd) => self.on_command(cmd, Some(&out)),
                         None => return None,
                     },
-                    event = self.sender.event() => self.sender.on_event(event, &out),
                     () = sleep_until(deadline) => {
                         if pinged {
                             return Some("no answer from the helper".to_owned());
@@ -1165,8 +1151,8 @@ impl Link {
             | ServerMsg::AuthOk { .. }
             | ServerMsg::AuthFailed { .. }
             | ServerMsg::RelayOk
-            | ServerMsg::RelayFailed { .. } => {}
-            ServerMsg::Update { status } => self.sender.on_status(status),
+            | ServerMsg::RelayFailed { .. }
+            | ServerMsg::Update { .. } => {}
             ServerMsg::Network { info } => {
                 // Only this computer's own background part tells the key, and only on its own
                 // windows' token connections: that is the network the machine list comes from.
@@ -1541,7 +1527,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{ConnState, MachineConfig, UpdateNote};
+    use crate::{ConnState, MachineConfig};
 
     struct Fixture {
         link: Link,
@@ -1590,15 +1576,7 @@ mod tests {
             let wake: Wake = Arc::new(move || {
                 w.fetch_add(1, Ordering::SeqCst);
             });
-            // Nothing to offer: no own exe, no local machine, and no scans.
-            let sender = update::Sender::new(
-                state.clone(),
-                wake.clone(),
-                update::Offers::new(None, update::RESCAN),
-                String::new(),
-                update::BUSY_RETRY,
-            );
-            let link = Link::new(state.clone(), wake, mpsc::unbounded_channel().1, sender);
+            let link = Link::new(state.clone(), wake, mpsc::unbounded_channel().1);
             let (out, sent) = mpsc::unbounded_channel();
             let mut f = Fixture {
                 link,
@@ -2820,7 +2798,7 @@ mod tests {
     }
 
     #[test]
-    fn logins_keep_the_helpers_build_and_settle_update_notes() {
+    fn logins_keep_the_helpers_build_without_negotiating_transfers() {
         let mut f = Fixture::new(vec![]);
         let helper = |build: &str| HelperBuild {
             build: Some(build.into()),
@@ -2831,42 +2809,26 @@ mod tests {
         };
         let old = "20261125T110000Z-aaaaaaa";
         let new = "20261125T130000Z-bbbbbbb";
-        f.s().update = UpdateNote::Refused {
-            build: new.into(),
-            reason: "can't write".into(),
-        };
+        assert!(
+            !announced_features()
+                .iter()
+                .any(|f| f == vilicus_protocol::FEATURE_UPDATE)
+        );
         f.connect_as(
             DesktopState::Active,
-            vec![FEATURE_PROJECTS.into(), FEATURE_UPDATE.into()],
+            vec![
+                FEATURE_PROJECTS.into(),
+                vilicus_protocol::FEATURE_UPDATE.into(),
+            ],
             helper(old),
         );
         assert_eq!(f.s().helper, helper(old));
-        assert_eq!(
-            f.s().update,
-            UpdateNote::None,
-            "a refusal ends with its connection"
-        );
-
-        // A transfer in progress ends with the connection; the build is kept while offline.
-        f.s().update = UpdateNote::Sending {
-            build: new.into(),
-            sent: 1,
-            size: 2,
-        };
         let before = f.wakes.load(Ordering::SeqCst);
         f.link.disconnected("gone".into());
-        assert_eq!(f.s().update, UpdateNote::None);
         assert!(f.wakes.load(Ordering::SeqCst) > before, "no wake-up");
         assert_eq!(f.s().helper, helper(old));
 
-        // An install is over once the helper reports that build.
-        let installing = UpdateNote::Installing { build: new.into() };
-        f.s().update = installing.clone();
-        f.link.disconnected("restarting".into());
-        f.connect_as(DesktopState::Active, vec![], helper(old));
-        assert_eq!(f.s().update, installing, "still waiting for a quiet moment");
         f.connect_as(DesktopState::Active, vec![], helper(new));
-        assert_eq!(f.s().update, UpdateNote::None);
         assert_eq!(f.s().helper, helper(new));
 
         // An answer nobody waits for changes nothing.
@@ -2876,7 +2838,6 @@ mod tests {
             },
             &f.out,
         );
-        assert_eq!(f.s().update, UpdateNote::None);
         assert!(f.sent().is_empty());
     }
 

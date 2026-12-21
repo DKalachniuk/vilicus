@@ -93,7 +93,7 @@ impl PartialOrd for BuildId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {
     pub id: BuildId,
-    /// Built with `build-release.ps1 -Publish`: the only builds that spread to other machines.
+    /// Marked for publication. Automatic updates require this mark and a signed manifest.
     pub published: bool,
 }
 

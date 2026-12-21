@@ -40,9 +40,9 @@ use uuid::Uuid;
 use vilicus_protocol::{
     AgentProvider, ClaudeRole, ClaudeSpawn, ClientMsg, ControllerClaim, ControllerInfo,
     DesktopState, FEATURE_CODEX_CONTROLLERS, FEATURE_CODEX_SESSIONS, FEATURE_CONTROLLERS,
-    FEATURE_NETWORK, FEATURE_PROJECT_FOLDERS, FEATURE_PROJECTS, FEATURE_UPDATE, FeedAuthor,
-    FeedEntry, JoinProgress, JoinRequestInfo, PROTOCOL_VERSION, PeerMsg, ProjectInfo, RequestId,
-    ServerMsg, SessionInfo,
+    FEATURE_NETWORK, FEATURE_PROJECT_FOLDERS, FEATURE_PROJECTS, FeedAuthor, FeedEntry,
+    JoinProgress, JoinRequestInfo, PROTOCOL_VERSION, PeerMsg, ProjectInfo, RequestId, ServerMsg,
+    SessionInfo,
 };
 use vilicus_secure::{Mode, NetworkKey, Opener, Sealer, SecureError, mode_byte, respond};
 
@@ -54,7 +54,7 @@ use crate::{
     projects::{MissingFolder, SetError},
     relay::{self, RelayedWs, StreamEnd},
     session::{Attachment, StreamItem},
-    update::{self, Announced, Transfer},
+    update::{self, Announced},
 };
 
 /// From accepting the connection to a valid `auth`.
@@ -897,7 +897,6 @@ async fn run<S: Transport>(
     let wants_restore = features
         .iter()
         .any(|f| f == vilicus_protocol::FEATURE_WORKSPACE_RESTORE);
-    let wants_update = features.iter().any(|f| f == FEATURE_UPDATE);
     let wants_network = features.iter().any(|f| f == FEATURE_NETWORK);
     let wants_controllers = features.iter().any(|f| f == FEATURE_CONTROLLERS);
     let wants_session_updates = features
@@ -953,9 +952,6 @@ async fn run<S: Transport>(
     }
     if wants_web_status {
         helper_features.push(vilicus_protocol::FEATURE_WEB_UI_STATUS.to_owned());
-    }
-    if hub.update_config().is_some() {
-        helper_features.push(FEATURE_UPDATE.to_owned());
     }
     let machine_id = hub.machine_id();
     if machine_id.is_some() {
@@ -1091,7 +1087,6 @@ async fn run<S: Transport>(
         projects: wants_projects,
         folder_browser,
         project_folders: wants_project_folders,
-        update: wants_update,
         network: wants_network,
         controllers: wants_controllers,
         codex_sessions: features.iter().any(|f| f == FEATURE_CODEX_SESSIONS),
@@ -1533,7 +1528,6 @@ struct Wants {
     projects: bool,
     /// The client takes `folder_missing` (see `set_project_reply`).
     project_folders: bool,
-    update: bool,
     network: bool,
     controllers: bool,
     codex_sessions: bool,
@@ -1563,28 +1557,11 @@ async fn handle_requests<S: Transport>(
     let mut file = None;
     let mut file_deadline = Instant::now();
     let mut viewers = Viewers::default();
-    // Dropped with the connection: its temp file goes and the hub's claim is released.
-    let mut transfer: Option<Transfer> = None;
-    // A transfer is discarded when its sender sends no update message for this long: one that
-    // vanished (sleep, a VPN gone) is otherwise noticed only when this connection is written
-    // to, and meanwhile every other sender is told `busy`.
-    let idle = hub
-        .update_config()
-        .map_or(update::TRANSFER_IDLE, |c| c.transfer_idle);
-    let mut last_update = Instant::now();
     loop {
         let next = tokio::select! {
             frame = stream.next() => frame,
             () = sleep_until(file_deadline), if file.is_some() => {
                 file = None;
-                continue;
-            }
-            () = sleep_until(last_update + idle), if transfer.is_some() => {
-                if let Some(stalled) = transfer.take() {
-                    crate::log::line(format!("update: transfer of {} stalled for {} s; discarded",
-                        stalled.build().short(), idle.as_secs_f32()));
-                    blocking(move || drop(stalled)).await;
-                }
                 continue;
             }
         };
@@ -1630,17 +1607,11 @@ async fn handle_requests<S: Transport>(
                     }
                     continue;
                 }
-                let is_update = matches!(
-                    request,
-                    ClientMsg::UpdateBegin { .. } | ClientMsg::UpdatePiece { .. }
-                );
                 let conn = Conn {
                     viewers: &mut viewers,
-                    transfer: &mut transfer,
                     wants_projects: wants.projects,
                     folder_browser: wants.folder_browser,
                     wants_project_folders: wants.project_folders,
-                    wants_update: wants.update,
                     wants_network: wants.network,
                     wants_controllers: wants.controllers,
                     wants_codex_sessions: wants.codex_sessions,
@@ -1659,21 +1630,9 @@ async fn handle_requests<S: Transport>(
                 let reply = handle(request, hub, &out, conn).await;
                 timing.finish(match &reply {
                     Some(ServerMsg::Error { .. }) => "error",
-                    Some(ServerMsg::Update {
-                        status: vilicus_protocol::UpdateStatus::Broken { .. },
-                    }) => "error",
-                    Some(ServerMsg::Update {
-                        status: vilicus_protocol::UpdateStatus::Refused { .. },
-                    }) => "refused",
-                    Some(ServerMsg::Update {
-                        status: vilicus_protocol::UpdateStatus::Busy,
-                    }) => "busy",
                     None => "dispatched",
                     _ => "ok",
                 });
-                if is_update {
-                    last_update = Instant::now();
-                }
                 reply
             }
             Ok(Some(Err(message))) => Some(error(message)),
@@ -1747,11 +1706,9 @@ fn request_name(request: &ClientMsg) -> &'static str {
 struct Conn<'a> {
     performance: bool,
     viewers: &'a mut Viewers,
-    transfer: &'a mut Option<Transfer>,
     wants_projects: bool,
     folder_browser: bool,
     wants_project_folders: bool,
-    wants_update: bool,
     wants_network: bool,
     wants_controllers: bool,
     wants_codex_sessions: bool,
@@ -1780,11 +1737,9 @@ async fn handle(
     let Conn {
         performance,
         viewers,
-        transfer,
         wants_projects,
         folder_browser,
         wants_project_folders,
-        wants_update,
         wants_network,
         wants_controllers,
         wants_codex_sessions,
@@ -1796,19 +1751,6 @@ async fn handle(
         list_requests,
     } = conn;
     let hub = hub.clone();
-    // Without `update` the client would never understand the answer; and a helper without
-    // the feature has nothing to answer with.
-    if matches!(
-        request,
-        ClientMsg::UpdateBegin { .. } | ClientMsg::UpdatePiece { .. }
-    ) {
-        if !wants_update {
-            return Some(error("This app doesn't support updates; update it"));
-        }
-        if hub.update_config().is_none() {
-            return Some(error("This helper doesn't take updates"));
-        }
-    }
     // Without `projects` the client would never see the resulting list or an `ok`.
     if !wants_projects {
         let request_id = match &request {
@@ -2003,40 +1945,9 @@ async fn handle(
         ClientMsg::SetTask { id, task, request } => {
             answer(blocking(move || hub.set_task(id, &task)).await, request)
         }
-        ClientMsg::UpdateBegin {
-            build,
-            size,
-            sha256,
-            manifest,
-        } => {
-            // A new offer discards the one in progress (its file and claim) first.
-            let old = transfer.take();
-            let (started, status) = blocking(move || {
-                drop(old);
-                match update::begin(&hub, &build, size, &sha256, manifest.as_deref()) {
-                    Ok(t) => (Some(t), vilicus_protocol::UpdateStatus::Go),
-                    Err(status) => {
-                        log_status("offer", &status);
-                        (None, status)
-                    }
-                }
-            })
-            .await;
-            *transfer = started;
-            Some(ServerMsg::Update { status })
-        }
-        ClientMsg::UpdatePiece { offset, data } => {
-            let mut current = transfer.take();
-            let (current, status) = blocking(move || {
-                let status = update::piece(&hub, &mut current, offset, &data);
-                (current, status)
-            })
-            .await;
-            *transfer = current;
-            if matches!(status, vilicus_protocol::UpdateStatus::Broken { .. }) {
-                log_status("transfer", &status);
-            }
-            Some(ServerMsg::Update { status })
+        // Keep decoding legacy requests, but never accept executables from a peer.
+        ClientMsg::UpdateBegin { .. } | ClientMsg::UpdatePiece { .. } => {
+            Some(error("This helper doesn't take updates from clients"))
         }
         ClientMsg::AskToJoin { address, request } => {
             if !local {
@@ -2409,18 +2320,6 @@ const NO_NETWORK_FEATURE: &str = "This app doesn't support the machine network; 
 const NO_CONTROLLERS_FEATURE: &str = "This app doesn't support controllers; update it";
 /// Why a client can't post as Vilicus: only the background part itself does.
 const VILICUS_POSTS_ITSELF: &str = "Only Vilicus itself posts as Vilicus";
-
-/// Logs why an offer or piece wasn't accepted.
-fn log_status(what: &str, status: &vilicus_protocol::UpdateStatus) {
-    use vilicus_protocol::UpdateStatus::{Broken, Busy, Refused};
-    match status {
-        Refused { reason } | Broken { reason } => {
-            crate::log::line(format!("update: {what} not accepted: {reason}"));
-        }
-        Busy => crate::log::line(format!("update: {what} not accepted: busy")),
-        _ => {}
-    }
-}
 
 /// The reply to a spawn: the session, or why it didn't start.
 fn spawn_reply(spawned: anyhow::Result<SessionInfo>, request: Option<RequestId>) -> ServerMsg {

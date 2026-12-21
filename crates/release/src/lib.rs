@@ -3,9 +3,8 @@
 //! A manifest lists, for one build id, each released file by operating system and processor
 //! type with its size and SHA-256. The publisher signs it with an Ed25519 key; every build
 //! carries the publisher's public keys (`publisher-keys.txt`, compiled in) and installs an
-//! update only when a manifest signed by one of them names exactly that file. The format does
-//! not depend on how the manifest travels: a window sends it next to the file in
-//! `update_begin`, and the same text can sit beside a download (`vilicus-release.json`).
+//! update only when a manifest signed by one of them names exactly that file. GitHub Releases carry
+//! the signed manifest as a standalone asset (`vilicus-release.json`).
 //!
 //! The file is an envelope (JSON):
 //!

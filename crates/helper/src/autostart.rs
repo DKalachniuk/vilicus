@@ -1211,8 +1211,11 @@ pub fn start_host(exe: &Path, args: &[OsString]) -> io::Result<HostProcess> {
 
 #[cfg(unix)]
 pub fn install(exe: &Path) -> io::Result<String> {
-    let path = autostart_file();
-    std::fs::create_dir_all(path.parent().unwrap())?;
+    install_desktop_entry(exe, &autostart_file(), &autostart_icon())
+}
+
+#[cfg(unix)]
+fn install_desktop_entry(exe: &Path, path: &Path, icon: &Path) -> io::Result<String> {
     let executable = exe
         .to_str()
         .ok_or_else(|| io::Error::other("executable path is not UTF-8"))?;
@@ -1227,10 +1230,19 @@ pub fn install(exe: &Path) -> io::Result<String> {
         .replace('$', "\\$")
         .replace('%', "%%");
     let command = format!("\"{}\" background", quoted.replace('\\', "\\\\"));
+    // The Icon key is a desktop string, not an Exec argument. Spaces are literal.
+    let icon_path = icon
+        .to_str()
+        .filter(|s| !s.contains(['\n', '\r']))
+        .ok_or_else(|| io::Error::other("invalid desktop icon path"))?
+        .replace('\\', "\\\\");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::create_dir_all(icon.parent().unwrap())?;
+    config::write_atomic(icon, crate::icon::SVG)?;
     config::write_atomic(
-        &path,
+        path,
         &format!(
-            "[Desktop Entry]\nType=Application\nName=Vilicus\nExec={command}\nTerminal=false\n"
+            "[Desktop Entry]\nType=Application\nName=Vilicus\nIcon={icon_path}\nExec={command}\nTerminal=false\n"
         ),
     )?;
     Ok(command)
@@ -1242,11 +1254,33 @@ fn autostart_file() -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
+fn autostart_icon() -> std::path::PathBuf {
+    config::config_dir().join("autostart-icon.svg")
+}
+
+#[cfg(unix)]
 pub fn uninstall() -> io::Result<()> {
-    match std::fs::remove_file(autostart_file()) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+    for path in [autostart_file(), autostart_icon()] {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        }
     }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn desktop_entry_uses_the_installed_icon() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("autostart/vilicus.desktop");
+    let icon = dir.path().join("user config/vilicus/autostart-icon.svg");
+    let exe = dir.path().join("my apps/vilicus");
+    let command = install_desktop_entry(&exe, &entry, &icon).unwrap();
+    let text = std::fs::read_to_string(entry).unwrap();
+    assert!(text.contains(&format!("\nIcon={}\n", icon.display())));
+    assert!(text.contains(&format!("\nExec={command}\n")));
+    assert_eq!(std::fs::read_to_string(icon).unwrap(), crate::icon::SVG);
 }
 
 #[cfg(unix)]

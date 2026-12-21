@@ -16,8 +16,8 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 use vilicus_build::Build;
 use vilicus_client::{
-    Client, ClientOptions, ConnState, SessionInfo, SessionStatus, UPDATE_MAX_SIZE, Uuid,
-    machines::MachineList, update::is_local_drive,
+    Client, ConnState, SessionInfo, SessionStatus, UPDATE_MAX_SIZE, Uuid, machines::MachineList,
+    update::is_local_drive,
 };
 use vilicus_helper::signal::{Signal, Waiter};
 use vilicus_term::Screen;
@@ -489,19 +489,12 @@ impl App {
             .collect();
         let ctx = ctx.clone();
         let wake = self.performance.wake.clone();
-        self.client = Some(Client::new_with(
+        self.client = Some(Client::new(
             machines,
             Arc::new(move || {
                 wake.notified();
                 ctx.request_repaint();
             }),
-            ClientOptions {
-                own_exe: std::env::current_exe().ok(),
-                computer_name: computer_name(),
-                rescan: vilicus_client::RESCAN,
-                busy_retry: vilicus_client::BUSY_RETRY,
-                ..Default::default()
-            },
         ));
         self.config_error = None;
     }

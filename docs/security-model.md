@@ -9,7 +9,7 @@ when a device is lost. Report problems privately, see [SECURITY.md](../SECURITY.
 
 | Who | How it proves itself | Encryption | What it can do |
 | --- | --- | --- | --- |
-| This computer's window, `vilicus mcp` (controllers) | The machine's token from `helper.toml`, over loopback | None needed (loopback) | Everything: see, start, type into and end sessions; edit projects and controllers; join or reset the network; send updates |
+| This computer's window, `vilicus mcp` (controllers) | The machine's token from `helper.toml`, over loopback | None needed (loopback) | Everything: see, start, type into and end sessions; edit projects and controllers; join or reset the network |
 | A member of your network (another of your machines, or its window) | The network key, in a Noise handshake | Noise (ChaCha20-Poly1305) | Everything, on every member |
 | A window relayed through a member (office/home) | The network key, end to end; the relaying machine can't read it | Noise, end to end | Everything |
 | A machine joining | A six-digit code that both sides compare, approved on a member and on the new machine | Noise | Nothing until approved; then it gets the network key and is a member |
@@ -20,7 +20,7 @@ when a device is lost. Report problems privately, see [SECURITY.md](../SECURITY.
 Notes:
 
 - **Members trust each other completely.** A compromised member can control every other member,
-  including installing a build on them (below). Only add machines you control.
+  including running commands in their terminals. Only add machines you control.
 - **Listening address:** the background part listens on `0.0.0.0:7777` (every interface) by
   default. Prefer your VPN address (`vilicus install --listen <vpn-ip>:7777`) and allow the
   port only on private networks in the firewall. See [installation](installation.md).
@@ -30,14 +30,16 @@ Notes:
 
 ## Updates (Windows)
 
-A window sends the newest published build to the machines it is connected to. The receiving
-machine installs it only if a **release manifest signed by the publisher** names exactly that
-file. The publisher's public keys are compiled into every build (see
-[signed updates](signed-updates.md)). The receiver then checks the size, hash, processor type,
-build id and published mark, installs at a quiet moment, and rolls back if the new build doesn't
-come up. A member or a token login on this computer can trigger an update, but it can only
-install builds the publisher signed. It can't install its own. Builds older than signed updates
-don't check signatures; they accept any published-marked build until they update once.
+Each Windows background part checks the latest published release of `drussilla/vilicus` over
+HTTPS. These requests use no GitHub credentials. GitHub and its asset servers can see the
+requesting IP address and the requested asset, including the architecture for a ZIP download.
+The helper rejects executable transfers from windows and network members.
+
+The running build uses its compiled-in publisher keys to verify the
+[signed manifest](signed-updates.md) before downloading the ZIP. It checks the executable's
+size, SHA-256, processor type, build ID and published mark before installation. Only newer
+builds qualify, and a build that failed here is skipped. Existing older helpers retain their
+previous update behavior until replaced.
 
 ## Agents run with your permissions
 
