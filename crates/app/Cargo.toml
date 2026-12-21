@@ -40,9 +40,13 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 tokio.workspace = true
 
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }
+
 # `tests/session_host.rs`: watching and stopping the host processes it starts.
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = [
+    "Win32_UI_Shell",
     "Win32_Foundation",
     "Win32_System_Diagnostics_ToolHelp",
 ] }

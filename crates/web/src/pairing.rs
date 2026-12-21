@@ -80,10 +80,16 @@ pub fn load_or_create_card(path: &Path, origin: &str, fingerprint: &str) -> Resu
         .render::<svg::Color>()
         .min_dimensions(256, 256)
         .build();
+    // The card is a local file and must render before the gateway is trusted.
+    let icon = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        vilicus_helper::icon::SVG,
+    );
     let html = format!(
         r#"<!doctype html><meta charset="utf-8"><title>Pair with Vilicus</title>
+<link rel="icon" href="data:image/svg+xml;base64,{icon}">
 <style>body{{font:18px system-ui;max-width:38em;margin:8vh auto;padding:1em}}svg{{display:block}}code{{overflow-wrap:anywhere}}</style>
-<h1>Pair with Vilicus</h1><p>Connect your phone to the VPN, then scan this code with its camera.</p>
+<h1><img alt="" width="36" height="36" style="vertical-align:middle" src="data:image/svg+xml;base64,{icon}"> Pair with Vilicus</h1><p>Connect your phone to the VPN, then scan this code with its camera.</p>
 {qr}<p>Or open <a href="{origin}">{origin}</a> and enter {CODE_MARKER}{code}</code></span>.</p>
 <p>You can also enter this code at another enabled gateway in the same Vilicus network after the gateways sync.</p>
 <p>Verify the gateway certificate on first use. Its SHA-256 fingerprint is <code>{fingerprint}</code>.</p>
@@ -112,6 +118,8 @@ mod tests {
         fs::write(&path, format!("and enter <code>{original}</code>")).unwrap();
         let start = || load_or_create_card(&path, origin, "fingerprint").unwrap();
         assert_eq!(start(), original);
+        let card = fs::read_to_string(&path).unwrap();
+        assert!(card.contains(r#"rel="icon" href="data:image/svg+xml;base64,"#));
         assert_eq!(start(), original);
         fs::remove_file(&path).unwrap();
         let fresh = start();

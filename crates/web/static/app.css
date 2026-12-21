@@ -40,12 +40,8 @@ header strong {
   letter-spacing: -0.03em;
 }
 .mark {
-  font: 800 1.1rem/2rem system-ui;
-  text-align: center;
   width: 2rem;
-  border-radius: 0.5rem;
-  background: #a396fb;
-  color: #171324;
+  height: 2rem;
 }
 .divider {
   height: 1rem;
