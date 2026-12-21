@@ -68,6 +68,7 @@ test = false
 doc = false
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 vilicus-release = { path = "../release", features = ["test-util"] }
 tempfile = "3.27.0"
 vilicus-build = { path = "../build", features = ["test-util"] }

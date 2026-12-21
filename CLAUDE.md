@@ -255,8 +255,10 @@ release build of the app takes ~1 min (ARM64 native).
 - **Tests use scratch names and keys** (with the process id, and the test's name where tests
   run in parallel) for mutexes, events, the Run key and the marker key, and a temp
   `helper.toml`; never the real ones.
-- **No exe file icon:** that needs a resource compiler, which the pure-Rust toolchain doesn't
-  have; the window and tray icons are drawn at run time (`icon::rgba`).
+- **App icons:** the window and tray use `vilicus_helper::icon::rgba`. After changing the design,
+  run `cargo run -p vilicus-helper --example export_icons` to refresh the ICO and PNGs in
+  `assets/icons` and update the matching SVG. The app build script embeds the ICO using the
+  Windows SDK resource compiler (MSVC) or windres (MinGW).
 - **Windowless CLI output:** PowerShell doesn't wait for `vilicus` (GUI subsystem)
   unless its output is piped: `vilicus token | Out-Host` waits. Never pipe `install`:
   the detached `background` it starts inherits the pipe (std spawns with handle inheritance), so the

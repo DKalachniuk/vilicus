@@ -10,6 +10,10 @@ const shell = [
   "/terminal-font.woff2",
   "/manifest.webmanifest",
   "/icon.svg",
+  "/favicon.ico",
+  "/apple-touch-icon.png",
+  "/icon-192.png",
+  "/icon-512.png",
 ];
 self.addEventListener("install", (event) =>
   event.waitUntil(
