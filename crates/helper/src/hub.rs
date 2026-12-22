@@ -401,10 +401,13 @@ impl Hub {
             settled: AtomicBool::new(false),
             _pruning: pruning,
         });
-        hub.start_claude();
-        // Vilicus's own "needs you" about sessions that moved on while no background part ran
-        // (their records changed at load, without effects).
+        // What the hooks spooled while no background part ran led to, before any newer one.
         let claude = hub.claude.as_ref();
+        for (id, effects) in claude.map(Claude::take_replayed).unwrap_or_default() {
+            hub.on_claude(id, &effects);
+        }
+        hub.start_claude();
+        // Vilicus's own "needs you" about sessions that moved on otherwise.
         (hub.feed).close_stale(hub.now(), |id| claude.is_some_and(|c| c.needs_you(id)));
         feed::spawn_pruning(Arc::downgrade(&hub), prune_stop);
         let weak = Arc::downgrade(&hub);

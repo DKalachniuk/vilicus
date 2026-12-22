@@ -10,7 +10,7 @@
 //! ([`claude_command`]).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -1571,6 +1571,8 @@ pub(crate) struct Claude {
     pub cfg: ClaudeConfig,
     state: Mutex<State>,
     worker: Mutex<Option<Worker>>,
+    /// See `take_replayed`.
+    replayed: Mutex<Vec<(Uuid, Vec<Effect>)>>,
 }
 
 struct State {
@@ -1632,15 +1634,36 @@ impl Claude {
             awaited,
             stopped: false,
         };
+        let mut replayed = Vec::new();
         for frame in spooled {
             // Their processes are watched with every other record's (`processes`).
-            state.apply(&cfg, &frame, now, true);
+            if let Some(applied) = state.apply(&cfg, &frame, now, true) {
+                replayed.push((frame.session, applied.effects));
+            }
         }
         Claude {
             cfg,
             state: Mutex::new(state),
             worker: Mutex::new(None),
+            replayed: Mutex::new(replayed),
         }
+    }
+
+    /// The effects of the spooled events `load` applied, by session, in order; once. A wait
+    /// that a later event ended or replaced is left out: nobody needs to hear of it any more.
+    pub fn take_replayed(&self) -> Vec<(Uuid, Vec<Effect>)> {
+        let mut replayed = std::mem::take(&mut *lock(&self.replayed));
+        let mut settled = HashSet::new();
+        for (id, effects) in replayed.iter_mut().rev() {
+            if settled.contains(id) {
+                effects.retain(|e| !matches!(e, Effect::Waiting(_)));
+            } else if (effects.iter())
+                .any(|e| matches!(e, Effect::Waiting(_) | Effect::LeftWaiting | Effect::Ended))
+            {
+                settled.insert(*id);
+            }
+        }
+        replayed
     }
 
     /// Serves the hook pipe (each frame to `on_frame`, see [`hook::OnFrame`]) and calls

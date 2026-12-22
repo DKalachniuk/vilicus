@@ -18,7 +18,12 @@ use std::{
 use common::*;
 use tokio::sync::broadcast::error::TryRecvError;
 use vilicus_helper::{
-    Hub, HubConfig, channel, claude::ClaudeConfig, hub::SpawnRequest, session::StreamItem,
+    Hub, HubConfig, channel,
+    claude::ClaudeConfig,
+    hook::{self, HOOK_VERSION, HookFrame},
+    hosts::{HostLauncher, HostsConfig},
+    hub::SpawnRequest,
+    session::StreamItem,
     shell::default_shell,
 };
 use vilicus_protocol::{
@@ -746,6 +751,78 @@ fn a_waiting_session_posts_and_closes_its_own_needs_you() {
     assert_eq!(closed.text, waiting.text);
     state_until(&hub, id, ClaudeState::Idle);
     assert_eq!(vilicus_entries(&hub, id).len(), 1);
+}
+
+/// What spooled while no background part ran reaches the feed once the next one starts.
+#[test]
+fn hooks_spooled_while_away_post_and_close_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = channel::scratch_pipe_name("feed-spool");
+    let config = || HubConfig {
+        hosts: HostsConfig {
+            pipe: pipe.clone(),
+            markers: Some(dir.path().join("hosts")),
+            launcher: HostLauncher::InProcess,
+        },
+        ..hub_config(dir.path(), true)
+    };
+    let first = with_projects(TestHub::new(config()), dir.path());
+    let spawn = || first.spawn(worker("Acme", "")).unwrap().id;
+    let (known, dismissed, asked, answered, ended) = (spawn(), spawn(), spawn(), spawn(), spawn());
+    let ask = |question: &str| {
+        serde_json::json!({"hook_event_name": "Notification",
+            "notification_type": "permission_prompt", "message": question})
+    };
+    // Posted already: one still open (its hook got no answer and spooled too), one the user
+    // dismissed.
+    let applied = first.test_hook_event(known, ask("Known?"));
+    first.test_hook_event(dismissed, ask("Dismissed?"));
+    let gone = vilicus_entries(&first, dismissed)[0].id;
+    first.dismiss_feed(gone).unwrap();
+    let acme = MessageFrom::Controller {
+        project: "Acme".into(),
+    };
+    (first.queue_message(ended, acme, "carry on".into(), false)).unwrap();
+    first.shutdown();
+
+    let spool = |session: Uuid, frame: Uuid, event: serde_json::Value| {
+        let frame = HookFrame {
+            version: HOOK_VERSION,
+            frame,
+            session,
+            pid: 0,
+            created: 0,
+            event,
+        };
+        hook::spool(&dir.path().join("claude").join("spool"), &frame).unwrap();
+        // They are read in the order of their milliseconds.
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    spool(known, applied, ask("Known?"));
+    spool(asked, Uuid::new_v4(), ask("Asked?"));
+    spool(answered, Uuid::new_v4(), ask("Answered?"));
+    let stop = serde_json::json!({"hook_event_name": "Stop", "last_assistant_message": "done"});
+    spool(answered, Uuid::new_v4(), stop);
+    let end = serde_json::json!({"hook_event_name": "SessionEnd", "reason": "other"});
+    spool(ended, Uuid::new_v4(), end);
+
+    // Made before any assertion, so its drop ends the sessions whatever fails.
+    let second = TestHub::new(config());
+    let texts = |id: Uuid| {
+        let entries = vilicus_entries(&second, id).into_iter();
+        entries
+            .map(|e| (e.text, e.needs_you == Some(NeedsYouState::Open)))
+            .collect::<Vec<_>>()
+    };
+    let waiting =
+        |question: &str| format!("\"Login bug\" on test-host is waiting for an answer: {question}");
+    assert_eq!(texts(known), [(waiting("Known?"), true)]);
+    assert_eq!(texts(dismissed), [(waiting("Dismissed?"), false)]);
+    assert_eq!(texts(asked), [(waiting("Asked?"), true)]);
+    assert_eq!(texts(answered), []);
+    let problem = "Couldn't deliver a message from Acme controller to \"Login bug\" on test-host: \
+                   Claude ended";
+    assert_eq!(texts(ended), [(problem.to_owned(), false)]);
 }
 
 #[test]
