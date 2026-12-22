@@ -417,6 +417,13 @@ release build of the app takes ~1 min (ARM64 native).
     first`): its settings, claim and session are kept by name.
   - **Folder trust:** `--dangerously-skip-permissions` does not skip Claude Code's folder-trust
     question; a session sits at it and shows as stuck at start (60 s).
+  - **Senders' tags in messages:** an agent trusts a message by its tag, so no other text may
+    look like one. `check_name` drops control and bidi control characters and line separators
+    from project and task names; names stored before that are looked up as they are
+    (`projects::known_name`) and still load. `Hub::queue` and a first prompt pass everything but
+    the user's own text through `MessageFrom::quote_tags`, which puts `> ` before a later line
+    that reads as a sender's tag. `vilicus mcp`'s reports are one line each (`one_line`): names
+    also come from older helpers.
   - **Reserved task names:** `Controller` and `Root controller` (`projects::check_task_name`);
     only the controllers' own spawns may use them.
   - **Cron schedules:** `PromptSchedule.cron` (parser in `vilicus_protocol::cron`, matched against

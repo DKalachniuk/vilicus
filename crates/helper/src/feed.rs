@@ -491,9 +491,10 @@ pub fn check(entry: NewEntry) -> Result<NewEntry, String> {
             return Err("A link must be at most 2,000 characters".into());
         }
     }
-    let name = |what: &str, name: &str| check_name(what, &strip_controls(name, false));
-    let task = entry.task.map(|t| name("Task", &t)).transpose()?;
-    let project = (entry.project).map(|p| name("Project", &p)).transpose()?;
+    let task = entry.task.map(|t| check_name("Task", &t)).transpose()?;
+    let project = (entry.project)
+        .map(|p| check_name("Project", &p))
+        .transpose()?;
     Ok(NewEntry {
         text,
         task,

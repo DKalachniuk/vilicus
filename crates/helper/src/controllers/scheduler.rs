@@ -14,7 +14,20 @@ use crate::{
     projects::{check_task_name, key},
 };
 
+/// Checks `settings` before they are saved.
 pub(super) fn validate(settings: &mut ControllerSettings) -> Result<(), String> {
+    validate_stored(settings)?;
+    for schedule in settings.schedules.iter_mut().flatten() {
+        if let ScheduleTarget::NewSession { task, .. } = &mut schedule.target {
+            *task = check_task_name(task)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`validate`] for settings read from the file, but for the task names: one stored by an
+/// earlier build may be refused by now, and that never costs the whole file.
+pub(super) fn validate_stored(settings: &mut ControllerSettings) -> Result<(), String> {
     let Some(schedules) = settings.schedules.as_mut() else {
         return Ok(());
     };
@@ -31,9 +44,6 @@ pub(super) fn validate(settings: &mut ControllerSettings) -> Result<(), String> 
             schedule.cron = (!cron.is_empty()).then(|| cron.to_owned());
         }
         schedule.validate(settings.project.is_none())?;
-        if let ScheduleTarget::NewSession { task, .. } = &mut schedule.target {
-            *task = check_task_name(task)?;
-        }
     }
     Ok(())
 }

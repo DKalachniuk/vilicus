@@ -813,6 +813,10 @@ impl Hub {
         paused: bool,
     ) -> Result<Uuid, String> {
         let claude = self.claude.as_ref().ok_or_else(|| not_running(id))?;
+        let text = match from {
+            MessageFrom::You { .. } => text,
+            _ => from.quote_tags(&text),
+        };
         let queued = claude.queue(id, from, text, sender, paused, now_ms())?;
         self.notify();
         Ok(queued)
@@ -1663,7 +1667,7 @@ impl Hub {
         let refused = |why: String| anyhow::Error::new(Refused(why));
         // Settled before direnv runs, which may take long.
         let claude = match claude {
-            Some(spawn) => {
+            Some(mut spawn) => {
                 let Some(sessions) = &self.claude else {
                     let host = self.hostname();
                     return Err(refused(format!(
@@ -1690,17 +1694,23 @@ impl Hub {
                     crate::claude::first_prompt_from(role, project.as_deref(), from, this_computer)
                         .map_err(refused)?;
                 }
+                if let Some(from) = &spawn.from
+                    && !matches!(from, MessageFrom::You { .. })
+                {
+                    spawn.prompt = spawn.prompt.map(|text| from.quote_tags(&text));
+                }
                 Some((sessions, spawn))
             }
             None => None,
         };
         let mut start = match project {
-            // Only Vilicus's own controllers may take the controllers' task names.
+            // Only Vilicus's own controllers may take the controllers' task names; a restored
+            // session's may read as one only since names are cleaned.
             Some(name) => self
                 .project_start(
                     &name,
                     task,
-                    matches!(role, ClaudeRole::Controller | ClaudeRole::Root),
+                    matches!(role, ClaudeRole::Controller | ClaudeRole::Root) || restore.is_some(),
                 )
                 .map_err(refused)?,
             // The root controller (`Root controller`, in its own folder) is in no project.

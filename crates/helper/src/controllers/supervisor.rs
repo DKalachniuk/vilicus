@@ -63,7 +63,7 @@ use crate::{
     claude::{Claude, ClaudeConfig, ControllerRecord, collapse, now_ms, process_running},
     hub::{Hub, SpawnRequest},
     log,
-    projects::{check_name, key},
+    projects::{key, known_name},
 };
 
 /// The message a restarted controller gets first (the tag supplies `[Vilicus] `).
@@ -500,7 +500,7 @@ fn summaries(hub: &Hub, found: &Found) {
 /// `The <Project> controller isn't running` when it has no running session here. Blocking:
 /// saves its record.
 pub(crate) fn summary_now(hub: &Hub, project: &str) -> Result<(), String> {
-    let project = check_name("Project", project)?;
+    let project = known_name("Project", project)?;
     queue_summary(hub, &project)?;
     log::line(format!(
         "asked {} for its standup summary now",

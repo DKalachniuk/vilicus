@@ -51,7 +51,7 @@ use crate::{
     config::write_atomic,
     link::lock,
     log,
-    projects::{check_folder, check_name, key},
+    projects::{check_folder, key, known_name},
 };
 
 mod allowances;
@@ -126,7 +126,7 @@ impl Sharing {
             .filter(|c| c.rev <= MAX_REV)
             .filter_map(|c| {
                 let project = match &c.project {
-                    Some(p) => Some(key(&check_name("Project", p).ok()?)),
+                    Some(p) => Some(key(&known_name("Project", p).ok()?)),
                     None => None,
                 };
                 Some(ControllerClaim {
@@ -862,7 +862,7 @@ impl Controllers {
             return Err("That controller runs on this machine: turn it off here".into());
         }
         let k = match project {
-            Some(p) => Some(key(&check_name("Project", p)?)),
+            Some(p) => Some(key(&known_name("Project", p)?)),
             None => None,
         };
         let mut state = lock(&self.state);
@@ -1290,7 +1290,7 @@ fn read(path: &Path) -> Result<Contents, String> {
     })?;
     let mut contents = parsed.contents();
     for setting in &mut contents.settings {
-        scheduler::validate(&mut setting.settings)?;
+        scheduler::validate_stored(&mut setting.settings)?;
     }
     Ok(contents)
 }
@@ -1480,6 +1480,39 @@ mod tests {
         removed.schedules = Some(vec![]);
         loaded.set(removed, None, "desk", me, 1100, None).unwrap();
         assert!(loaded.list()[0].schedule_status.is_empty());
+    }
+
+    #[test]
+    fn names_stored_before_they_were_cleaned_keep_their_controller() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controllers.toml");
+        let (me, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let id = Uuid::from_u128(3);
+        fs::write(
+            &path,
+            format!(
+                "[[project]]\nname = \"Ac\\nme\"\non = true\nrev = 5\n\n[[project.schedules]]\n\
+                 id = \"{id}\"\nenabled = true\nminutes = 5\nprompt = \"Go\"\n\n\
+                 [project.schedules.target]\nkind = \"new_session\"\ntask = \"Contro\\u200eller\"\n\
+                 provider = \"claude\"\n\n\
+                 [[claim]]\nproject = \"ac\\nme\"\nmachine = \"{me}\"\non = true\nrev = 5\n"
+            ),
+        )
+        .unwrap();
+        let (store, warning) = Controllers::load(Some(path));
+        assert_eq!(warning, None);
+        assert!(store.list()[0].settings.on);
+        assert_eq!(store.claims(), [claim(Some("ac\nme"), me, true, 5)]);
+        // A move to another machine still reaches it, and so does a turn-off.
+        assert!(store.turn_off_away(Some("Ac\nme"), other, me, 6).is_err());
+        let moved = Sharing {
+            claims: vec![claim(Some("ac\nme"), other, true, 9)],
+            ..Sharing::default()
+        };
+        assert!(store.merge(&moved, me));
+        assert!(!store.list()[0].settings.on);
+        store.turn_off_away(Some("Ac\nme"), other, me, 10).unwrap();
+        assert_eq!(store.claims(), [claim(Some("ac\nme"), other, false, 10)]);
     }
 
     #[test]
