@@ -235,6 +235,8 @@ fn try_probe(hub: &Hub, cfg: &DiscoveryConfig) -> io::Result<Vec<NearbyMachine>>
         let (n, from) = match socket.recv_from(&mut buf) {
             Ok(got) => got,
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+            // Longer than any answer: that datagram is lost, the others still count.
+            Err(e) if oversized(&e) => continue,
             Err(e)
                 if matches!(
                     e.kind(),
