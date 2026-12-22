@@ -67,7 +67,7 @@ pub fn current(dir: &Path, status: &WebUiStatus) -> Option<WebGatewayInfo> {
     let info: WebGatewayInfo =
         serde_json::from_slice(&fs::read(dir.join("web-advert.json")).ok()?).ok()?;
     if info.pairing_verifier.is_none() {
-        if matches!(status, WebUiStatus::Running { listen } if *listen == info.listen) {
+        if matches!(status, WebUiStatus::Running { listen, .. } if *listen == info.listen) {
             return Some(info);
         }
         // Standalone gateways from before the lease protocol only wrote the address.
@@ -105,6 +105,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &next));
         let running = WebUiStatus::Running {
             listen: "127.0.0.1:8000".parse().unwrap(),
+            origin: None,
         };
         assert!(!Arc::ptr_eq(&next, &lookups.pending(&running)));
     }

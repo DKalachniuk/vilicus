@@ -1,3 +1,4 @@
+use crate::origin;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
@@ -12,6 +13,18 @@ use std::{
     time::{Duration, Instant},
 };
 use vilicus_protocol::{NetworkInfo, Uuid, WebGatewayInfo};
+
+fn preferred(peer: &WebGatewayInfo) -> String {
+    peer.origin
+        .clone()
+        .unwrap_or_else(|| origin::direct(peer.listen))
+}
+
+fn valid_peer_origin(peer: &WebGatewayInfo) -> bool {
+    peer.origin
+        .as_ref()
+        .is_none_or(|value| origin::parse(value).is_ok_and(|canonical| canonical == *value))
+}
 
 #[derive(Default, Deserialize, Serialize)]
 struct Devices {
@@ -43,6 +56,7 @@ pub struct Roaming {
     peers_file: PathBuf,
     config_dir: PathBuf,
     listen: SocketAddr,
+    origin: Option<String>,
     own: Option<(WebGatewayInfo, fs::File)>,
     cached: BTreeMap<Uuid, WebGatewayInfo>,
     peers: BTreeMap<Uuid, WebGatewayInfo>,
@@ -91,7 +105,13 @@ impl Roaming {
         ]
     }
 
-    pub fn load(config: &Path, state: &Path, listen: SocketAddr, code: &str) -> Result<Self> {
+    pub fn load(
+        config: &Path,
+        state: &Path,
+        listen: SocketAddr,
+        code: &str,
+        origin: Option<String>,
+    ) -> Result<Self> {
         let [devices_file, peers_file] = Self::files(state, listen);
         let mut devices: Devices = read(&devices_file)?;
         let card_hash = B64.encode(Sha256::digest(code.as_bytes()));
@@ -109,6 +129,7 @@ impl Roaming {
             peers_file,
             config_dir: config.to_owned(),
             listen,
+            origin,
             own: None,
             peers: BTreeMap::new(),
             online: BTreeSet::new(),
@@ -167,6 +188,7 @@ impl Roaming {
             network_id: net.network_id,
             machine_id: net.machine_id,
             listen: self.listen,
+            origin: self.origin.clone(),
             devices: self.devices.keys.clone(),
             pairing_verifier: Some(self.devices.card_hash.clone()),
         };
@@ -182,6 +204,7 @@ impl Roaming {
         peers.retain(|id, info| {
             info.network_id == net.network_id
                 && *id != net.machine_id
+                && valid_peer_origin(info)
                 && net.members.iter().any(|m| m.id == *id)
         });
         self.online.clear();
@@ -201,6 +224,7 @@ impl Roaming {
                 && !info.listen.ip().is_unspecified()
                 && info.listen.port() != 0
                 && info.devices.len() <= 128
+                && valid_peer_origin(&info)
             {
                 self.online.insert(id);
                 peers.insert(id, info);
@@ -220,7 +244,7 @@ impl Roaming {
         self.online
             .iter()
             .filter_map(|id| self.peers.get(id))
-            .map(|g| format!("https://{}", g.listen))
+            .map(preferred)
             .collect()
     }
 
@@ -232,7 +256,7 @@ impl Roaming {
             self.peers
                 .iter()
                 .filter(|(id, peer)| !self.online.contains(id) && peer.pairing_verifier.is_some())
-                .map(|(_, peer)| format!("https://{}", peer.listen))
+                .map(|(_, peer)| preferred(peer))
                 .collect(),
         )
     }
@@ -250,12 +274,12 @@ impl Roaming {
     }
 
     fn keys(&self, origin: &str) -> Option<&[String]> {
-        if origin == format!("https://{}", self.listen) {
+        if self.origin.as_deref() == Some(origin) || origin == origin::direct(self.listen) {
             return Some(&self.devices.keys);
         }
         self.peers
             .values()
-            .find(|g| origin == format!("https://{}", g.listen))
+            .find(|g| g.origin.as_deref() == Some(origin) || origin == origin::direct(g.listen))
             .map(|g| g.devices.as_slice())
     }
 
@@ -280,7 +304,13 @@ impl Roaming {
         self.challenges.insert(id, Instant::now());
         Some(id)
     }
-    pub fn verify(&mut self, origin: &str, path: &str, proof: &str) -> Option<String> {
+    pub fn verify(
+        &mut self,
+        origin: &str,
+        destination: &str,
+        path: &str,
+        proof: &str,
+    ) -> Option<String> {
         let mut parts = proof.split('.');
         let key = parts.next()?;
         let nonce: Uuid = parts.next()?.parse().ok()?;
@@ -292,10 +322,7 @@ impl Roaming {
         if issued.elapsed() >= Duration::from_secs(30) {
             return None;
         }
-        let message = format!(
-            "vilicus-web-v1\n{origin}\nhttps://{}\n{path}\n{nonce}",
-            self.listen
-        );
+        let message = format!("vilicus-web-v1\n{origin}\n{destination}\n{path}\n{nonce}");
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, B64.decode(key).ok()?)
             .verify(message.as_bytes(), &signature)
             .ok()?;
@@ -317,7 +344,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let addr = "10.0.0.2:7780".parse().unwrap();
         let origin = "https://10.0.0.2:7780";
-        let mut gw = Roaming::load(dir.path(), dir.path(), addr, "card").unwrap();
+        let alias = "https://desk.example";
+        let mut gw =
+            Roaming::load(dir.path(), dir.path(), addr, "card", Some(alias.into())).unwrap();
         let random = SystemRandom::new();
         let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
         let der = EcdsaKeyPair::generate_pkcs8(alg, &random).unwrap();
@@ -332,15 +361,25 @@ mod tests {
             )
         };
         let proof = sign(gw.challenge().unwrap(), origin, origin, "/api/fleet");
-        assert_eq!(gw.verify(origin, "/api/fleet", &proof).as_ref(), Some(&key));
-        assert!(gw.verify(origin, "/api/fleet", &proof).is_none());
+        assert_eq!(
+            gw.verify(origin, origin, "/api/fleet", &proof).as_ref(),
+            Some(&key)
+        );
+        assert!(gw.verify(origin, origin, "/api/fleet", &proof).is_none());
+        let proof = sign(gw.challenge().unwrap(), alias, alias, "/api/session/id");
+        assert_eq!(
+            gw.verify(alias, alias, "/api/session/id", &proof).as_ref(),
+            Some(&key)
+        );
+        let proof = sign(gw.challenge().unwrap(), alias, alias, "/api/fleet");
+        assert!(gw.verify(alias, origin, "/api/fleet", &proof).is_none());
         for (issuer, dest, path) in [
             ("https://elsewhere", origin, "/api/fleet"),
             (origin, "https://elsewhere", "/api/fleet"),
             (origin, origin, "/api/session/id"),
         ] {
             let proof = sign(gw.challenge().unwrap(), issuer, dest, path);
-            assert!(gw.verify(origin, "/api/fleet", &proof).is_none());
+            assert!(gw.verify(origin, origin, "/api/fleet", &proof).is_none());
         }
         Roaming::revoke(dir.path(), addr, &Roaming::device_id(&key)).unwrap();
         assert!(!gw.paired(origin, &key));
@@ -353,7 +392,7 @@ mod tests {
         let addr = "10.0.0.1:7780".parse().unwrap();
         let local_card = "0123456789abcdef0123456789abcdef";
         let peer_card = "abcdef0123456789abcdef0123456789";
-        let load = || Roaming::load(dir.path(), dir.path(), addr, local_card).unwrap();
+        let load = || Roaming::load(dir.path(), dir.path(), addr, local_card, None).unwrap();
         let mut gw = load();
         let remote = Uuid::new_v4();
         let mut net = NetworkInfo {
@@ -373,6 +412,7 @@ mod tests {
             machine_id: remote,
             network_id: net.network_id,
             listen: "10.0.0.2:7780".parse().unwrap(),
+            origin: None,
             devices: vec!["public".into()],
             pairing_verifier: Some(B64.encode(Sha256::digest(peer_card.as_bytes()))),
         };
@@ -401,6 +441,23 @@ mod tests {
         assert!(restarted.accepts_card(peer_card));
         assert_eq!(restarted.offline_endpoints(), Some(vec![origin.into()]));
         assert!(restarted.endpoints().is_empty());
+        let alias = "https://backup.example";
+        let mut named = info.clone();
+        named.origin = Some(alias.into());
+        restarted
+            .sync(Some(&net), vec![(remote, Some(named.clone()))])
+            .unwrap();
+        assert_eq!(restarted.endpoints(), [alias]);
+        assert!(restarted.paired(alias, "public"));
+        assert!(restarted.paired(origin, "public"));
+        restarted.sync(Some(&net), vec![]).unwrap();
+        assert_eq!(restarted.offline_endpoints(), Some(vec![alias.into()]));
+        named.origin = Some("https://backup.example/invalid".into());
+        restarted
+            .sync(Some(&net), vec![(remote, Some(named))])
+            .unwrap();
+        assert!(restarted.endpoints().is_empty());
+        assert!(!restarted.allows(alias));
         restarted
             .sync(Some(&net), vec![(remote, Some(info.clone()))])
             .unwrap();

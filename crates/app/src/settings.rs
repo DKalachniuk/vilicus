@@ -426,6 +426,7 @@ mod tests {
             let ctx = egui::Context::default();
             let status = Status::Live(WebUiStatus::Running {
                 listen: "127.0.0.1:7780".parse().unwrap(),
+                origin: None,
             });
             let mut s = Settings::default();
             let folded = width < 500.0;

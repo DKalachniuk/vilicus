@@ -5494,6 +5494,7 @@ dependencies = [
  "tokio",
  "toml",
  "tower",
+ "url",
  "vilicus-client",
  "vilicus-helper",
  "vilicus-protocol",
