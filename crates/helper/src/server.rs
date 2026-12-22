@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     fmt, io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -59,6 +59,16 @@ use crate::{
 
 /// From accepting the connection to a valid `auth`.
 const AUTH_DEADLINE: Duration = Duration::from_secs(10);
+/// The most connections from this computer that may be logging in at once: its windows, their
+/// `vilicus mcp` servers and the web gateway, all coming back together after a restart.
+const LOCAL_LOGINS: usize = 256;
+/// The most connections from other computers that may be logging in at once. Each may make this
+/// machine set aside `MAX_MESSAGE` bytes with one frame header, until `AUTH_DEADLINE`.
+const REMOTE_LOGINS: usize = 128;
+/// The most of `REMOTE_LOGINS` one address may hold.
+const REMOTE_LOGINS_PER_IP: usize = 32;
+/// At most one log line per this long about connections refused for these limits.
+const LOG_FULL_EVERY: Duration = Duration::from_secs(60);
 /// Messages waiting to be written to one client. When it is full, that client's viewers
 /// stop reading their sessions' streams and, once too far behind, get a fresh snapshot.
 const QUEUE_CAPACITY: usize = 256;
@@ -174,12 +184,93 @@ fn worth_waiting(e: &io::Error) -> bool {
     )
 }
 
-/// Accepts clients until the task is dropped. A failed connection never stops the server.
+/// The connections accepted that have not logged in yet: at most `LOCAL_LOGINS` from this
+/// computer and, apart from those, `REMOTE_LOGINS` from others, `REMOTE_LOGINS_PER_IP` from one
+/// address. So strangers can't use up this machine's memory, nor lock out its own windows.
+/// Relayed connections don't count: they come over a member's link, which has its own limits.
+#[derive(Default)]
+struct Logins(Mutex<LoginCounts>);
+
+#[derive(Default)]
+struct LoginCounts {
+    local: usize,
+    remote: HashMap<IpAddr, usize>,
+    /// When a refusal was last logged.
+    logged: Option<Instant>,
+}
+
+impl Logins {
+    /// A place for a connection from `peer` (`this_computer`: see `is_this_computer`), given
+    /// back when dropped; `None` if there is none left for it.
+    fn enter(self: &Arc<Self>, peer: IpAddr, this_computer: bool) -> Option<LoginPlace> {
+        let mut counts = self.0.lock().unwrap();
+        let remote = (!this_computer).then(|| peer.to_canonical());
+        let room = match &remote {
+            None => counts.local < LOCAL_LOGINS,
+            Some(ip) => {
+                counts.remote.values().sum::<usize>() < REMOTE_LOGINS
+                    && counts.remote.get(ip).copied().unwrap_or(0) < REMOTE_LOGINS_PER_IP
+            }
+        };
+        if !room {
+            let now = Instant::now();
+            if (counts.logged).is_none_or(|at| now.duration_since(at) >= LOG_FULL_EVERY) {
+                counts.logged = Some(now);
+                crate::log::line(format!(
+                    "{peer}: too many connections are logging in; closing this one (more are \
+                     logged at most every {} s)",
+                    LOG_FULL_EVERY.as_secs()
+                ));
+            }
+            return None;
+        }
+        match remote {
+            None => counts.local += 1,
+            Some(ip) => *counts.remote.entry(ip).or_default() += 1,
+        }
+        Some(LoginPlace {
+            logins: Arc::clone(self),
+            remote,
+        })
+    }
+}
+
+/// One connection's place among those logging in (see `Logins`).
+struct LoginPlace {
+    logins: Arc<Logins>,
+    /// The other computer it comes from; `None` for this one.
+    remote: Option<IpAddr>,
+}
+
+impl Drop for LoginPlace {
+    fn drop(&mut self) {
+        let mut counts = self.logins.0.lock().unwrap();
+        match self.remote {
+            None => counts.local -= 1,
+            Some(ip) => {
+                if let Some(n) = counts.remote.get_mut(&ip) {
+                    *n -= 1;
+                    if *n == 0 {
+                        counts.remote.remove(&ip);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Accepts clients until the task is dropped. A failed connection never stops the server; one
+/// too many that hasn't logged in is closed at once (see `Logins`).
 pub async fn serve(listener: TcpListener, hub: Arc<Hub>) -> anyhow::Result<()> {
+    let logins = Arc::new(Logins::default());
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                tokio::spawn(connection(stream, peer, hub.clone()));
+                let local = stream.local_addr().ok().map(|a| a.ip());
+                let this_computer = is_this_computer(peer.ip(), local);
+                if let Some(place) = logins.enter(peer.ip(), this_computer) {
+                    tokio::spawn(connection(stream, peer, this_computer, place, hub.clone()));
+                }
             }
             Err(e) => {
                 // Usually one connection failing before it was accepted; a pause keeps a
@@ -191,7 +282,13 @@ pub async fn serve(listener: TcpListener, hub: Arc<Hub>) -> anyhow::Result<()> {
     }
 }
 
-async fn connection(stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>) {
+async fn connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    this_computer: bool,
+    place: LoginPlace,
+    hub: Arc<Hub>,
+) {
     // Subscribed before anything else, so `disconnect_all` reaches unauthenticated clients too.
     let mut stop = hub.on_disconnect();
     crate::log::line(format!("{peer} connected"));
@@ -200,10 +297,9 @@ async fn connection(stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>) {
     if let Err(e) = stream.set_nodelay(true) {
         crate::log::line(format!("{peer}: can't disable Nagle's algorithm: {e}"));
     }
-    let local = stream.local_addr().ok().map(|a| a.ip());
     let origin = Origin {
         peer: Peer::Socket(peer),
-        this_computer: is_this_computer(peer.ip(), local),
+        this_computer,
     };
     let deadline = Instant::now() + AUTH_DEADLINE;
     let ws = tokio::select! {
@@ -211,7 +307,7 @@ async fn connection(stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>) {
         _ = stop.recv() => None,
     };
     if let Some(ws) = ws {
-        serve_connection(ws, origin, &hub, deadline, &mut stop).await;
+        serve_connection(ws, origin, Some(place), &hub, deadline, &mut stop).await;
     }
     crate::log::line(format!("{peer} disconnected"));
 }
@@ -231,15 +327,17 @@ pub(crate) async fn serve_relayed(hub: Arc<Hub>, end: StreamEnd) {
     let peer = origin.peer;
     crate::log::line(format!("{peer} connected"));
     let deadline = Instant::now() + AUTH_DEADLINE;
-    serve_connection(RelayedWs::new(end), origin, &hub, deadline, &mut stop).await;
+    serve_connection(RelayedWs::new(end), origin, None, &hub, deadline, &mut stop).await;
     crate::log::line(format!("{peer} disconnected"));
 }
 
 /// Serves a connection from `origin` until either side ends it or `stop` fires: a valid login
-/// before `deadline`, then whatever the connection turned out to be.
+/// before `deadline`, then whatever the connection turned out to be. `place` is given back as
+/// soon as the login is over.
 async fn serve_connection<S: Transport>(
     ws: S,
     origin: Origin,
+    place: Option<LoginPlace>,
     hub: &Arc<Hub>,
     deadline: Instant,
     stop: &mut broadcast::Receiver<()>,
@@ -248,6 +346,7 @@ async fn serve_connection<S: Transport>(
         login = authenticate(ws, origin, hub, deadline) => login,
         _ = stop.recv() => return,
     };
+    drop(place);
     match login {
         Some(Login::Client(authed)) => run(authed, origin, hub, stop).await,
         Some(Login::Peer(inbound, from)) => links::serve_inbound(hub, inbound, from, stop).await,
@@ -2504,10 +2603,7 @@ fn unknown(id: Uuid) -> ServerMsg {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::{self, ErrorKind},
-        sync::Mutex,
-    };
+    use std::io::{self, ErrorKind};
 
     use super::*;
 
@@ -2603,6 +2699,39 @@ mod tests {
             Some(ServerMsg::Ok { request: 6 })
         );
         assert_eq!(set_project_reply(Ok(stored), None, true), None);
+    }
+
+    #[test]
+    fn other_computers_never_use_up_the_places_to_log_in() {
+        let logins = Arc::new(Logins::default());
+        let ip = |n: u8| IpAddr::from([192, 0, 2, n]);
+        let enter = |peer: IpAddr| logins.enter(peer, false);
+        // One address gets its share, however it is written...
+        let mut places: Vec<_> = (0..REMOTE_LOGINS_PER_IP).map(|_| enter(ip(1))).collect();
+        assert!(places.iter().all(Option::is_some));
+        assert!(enter(ip(1)).is_none());
+        let IpAddr::V4(v4) = ip(1) else {
+            unreachable!()
+        };
+        assert!(enter(v4.to_ipv6_mapped().into()).is_none());
+        // ...and leaves room for others, up to the whole allowance.
+        for n in 2..=(REMOTE_LOGINS / REMOTE_LOGINS_PER_IP) as u8 {
+            places.extend((0..REMOTE_LOGINS_PER_IP).map(|_| enter(ip(n))));
+        }
+        assert_eq!(places.iter().flatten().count(), REMOTE_LOGINS);
+        assert!(enter(ip(200)).is_none());
+        // This computer has its own, also when it comes from its own address.
+        let local: Vec<_> = (0..LOCAL_LOGINS)
+            .map(|_| logins.enter(ip(9), true))
+            .collect();
+        assert!(local.iter().all(Option::is_some));
+        assert!(logins.enter(ip(9), true).is_none());
+        // A login that is over gives its place back.
+        places.remove(0);
+        assert!(enter(ip(1)).is_some());
+        drop((places, local));
+        let counts = logins.0.lock().unwrap();
+        assert_eq!((counts.local, counts.remote.len()), (0, 0));
     }
 
     type Reports = Arc<Mutex<Vec<ErrorKind>>>;
