@@ -80,6 +80,38 @@ fn before(ctx: &egui::Context) -> Before {
     ctx.data(|d| d.get_temp(before_id())).unwrap_or_default()
 }
 
+/// egui-winit reports Ctrl+Insert on Windows as Ctrl+C: puts the Insert key before such a copy,
+/// so the pane can tell them apart. `insert_down`: the key is down now.
+#[cfg(any(windows, test))]
+pub fn mark_insert_copies(events: &mut Vec<Event>, insert_down: bool) {
+    let is_insert = |i: usize| {
+        if events[i] != Event::Copy {
+            return false;
+        }
+        // A key released since tells which one it was.
+        let released = events[i..].iter().find_map(|ev| match ev {
+            Event::Key {
+                key: key @ (egui::Key::Insert | egui::Key::C),
+                pressed: false,
+                ..
+            } => Some(*key == egui::Key::Insert),
+            _ => None,
+        });
+        released.unwrap_or(insert_down)
+    };
+    let inserts: Vec<usize> = (0..events.len()).filter(|&i| is_insert(i)).collect();
+    for &i in inserts.iter().rev() {
+        let insert = Event::Key {
+            key: egui::Key::Insert,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        };
+        events.insert(i, insert);
+    }
+}
+
 /// Whether a dialog, menu or popup is open, or was when this frame began: what is typed,
 /// pasted or clicked is its, never the session's.
 pub fn covered(ctx: &egui::Context) -> bool {
@@ -201,6 +233,8 @@ pub fn show(
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     // A character carries no modifiers: the ones held when it came.
     let mut mods = before(ui.ctx()).modifiers;
+    // The event before was Ctrl+Insert: the copy after it is the same key press.
+    let mut inserted = false;
     ui.input(|i| {
         let report = |out: &mut Vec<u8>, action, at: (u16, u16), m: &egui::Modifiers| {
             let mods = Mods {
@@ -271,6 +305,7 @@ pub fn show(
                 } if hovered => ctrl_link(&grid, screen.vt(), *pos, modifiers),
                 _ => None,
             };
+            let after_insert = std::mem::take(&mut inserted);
             // Order matters, first match wins: the Ctrl+link arm comes first, so a Ctrl+press on a
             // link is neither the program's nor a selection's; the selection arms (guarded on
             // `dragging`, or Shift while the program has the mouse) come before the
@@ -406,6 +441,20 @@ pub fn show(
                         mouse.last = at;
                     }
                 }
+                // Copies the selection again and keeps it; never the program's.
+                Event::Key {
+                    key: egui::Key::Insert,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if typing && modifiers.ctrl && !modifiers.shift && !modifiers.alt => {
+                    inserted = true;
+                    copy = selection
+                        .as_ref()
+                        .and_then(|s| s.text.clone())
+                        .map(|text| (text, std::time::Instant::now()));
+                }
+                Event::Copy if after_insert => {}
                 _ if typing && !offline => {
                     if let Some(bytes) = event_bytes(ev, mods, app_cursor, bracketed) {
                         out.input.extend(bytes);
@@ -643,6 +692,8 @@ struct Selection {
     /// Shift was down at the start of the drag. Copy the rows as displayed.
     preserve_rows: bool,
     file_text: Option<String>,
+    /// What was copied when the drag ended.
+    text: Option<String>,
 }
 
 fn selected_file(selection: Option<&Selection>, at: Pos) -> Option<Link> {
@@ -669,6 +720,7 @@ impl Selection {
             dragging: true,
             preserve_rows,
             file_text: None,
+            text: None,
         }
     }
 
@@ -719,7 +771,8 @@ fn finish_selection(
             };
             #[cfg(windows)]
             let text = text.replace('\n', "\r\n");
-            Some(text).filter(|text| !text.is_empty())
+            s.text = Some(text).filter(|text| !text.is_empty());
+            s.text.clone()
         }
         None => {
             *selection = None;
@@ -1028,6 +1081,8 @@ pub fn event_bytes(
         Event::Text(text) => Some(text.as_bytes().to_vec()),
         Event::Paste(text) => Some(encode_paste(text, bracketed)),
         Event::Copy => Some(vec![0x03]),
+        // Shift+Delete on Windows; Ctrl+X comes without Shift.
+        Event::Cut if mods.shift => key_bytes(egui::Key::Delete, mods, app_cursor),
         Event::Cut => Some(vec![0x18]),
         Event::Key {
             key,
@@ -1223,6 +1278,76 @@ mod tests {
         assert!(pane_frame(&ctx, &mut screen, minus).is_empty());
         pane_frame(&ctx, &mut screen, vec![]);
         assert!(ctx.zoom_factor() < 1.0);
+    }
+
+    #[test]
+    fn ctrl_insert_copies_the_selection_and_never_interrupts() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        screen.process(b"hello world");
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let insert = || key(egui::Key::Insert, ctrl, true);
+        let run = |screen: &mut Screen, events| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let (input, full) = run_pane(&ctx, Id::unique("test"), screen, raw);
+            let copied: String = copies(&full.platform_output.commands).concat();
+            (input, copied)
+        };
+        run(&mut screen, vec![]);
+        // Nothing selected: nothing copied, and no interrupt either.
+        let none = (vec![], String::new());
+        assert_eq!(run(&mut screen, vec![insert(), Event::Copy]), none);
+        run(&mut screen, drag(&ctx, (0, 0), (0, 4), Modifiers::NONE));
+        // Windows reports the key as a copy (see `mark_insert_copies`), Linux as the key.
+        for events in [vec![insert(), Event::Copy], vec![insert()]] {
+            assert_eq!(run(&mut screen, events), (vec![], "hello".to_owned()));
+            assert!(selection(&ctx).is_some(), "the selection stays");
+        }
+        // Ctrl+C is still the program's.
+        assert_eq!(
+            run(&mut screen, vec![Event::Copy]),
+            (vec![3], String::new())
+        );
+    }
+
+    #[test]
+    fn a_copy_by_insert_is_told_from_ctrl_c() {
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let insert = key(egui::Key::Insert, ctrl, true);
+        let up = |k| key(k, ctrl, false);
+        let marked = |mut events: Vec<Event>, down| {
+            mark_insert_copies(&mut events, down);
+            events
+        };
+        let copy = || vec![Event::Copy];
+        assert_eq!(marked(copy(), false), copy());
+        assert_eq!(marked(copy(), true), [insert.clone(), Event::Copy]);
+        // Released within the same frame: the release says which key it was.
+        let c = vec![Event::Copy, up(egui::Key::C)];
+        assert_eq!(marked(c.clone(), true), c);
+        let quick = vec![Event::Copy, up(egui::Key::Insert), Event::Copy];
+        assert_eq!(
+            marked(quick, false),
+            [insert, Event::Copy, up(egui::Key::Insert), Event::Copy]
+        );
+    }
+
+    #[test]
+    fn shift_delete_is_the_key_not_a_cut() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        pane_frame(&ctx, &mut screen, vec![]);
+        // egui-winit on Windows: Shift+Delete is a cut, as Ctrl+X is.
+        let events = vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::Cut];
+        assert_eq!(pane_frame(&ctx, &mut screen, events), b"\x1b[3;2~");
+        let ctrl = Event::ModifiersChanged(Modifiers::CTRL | Modifiers::COMMAND);
+        assert_eq!(
+            pane_frame(&ctx, &mut screen, vec![ctrl, Event::Cut]),
+            [0x18]
+        );
     }
 
     #[test]

@@ -1006,6 +1006,14 @@ fn keyboard_focus(hwnd: std::num::NonZeroIsize, input: &egui::RawInput) -> bool 
     }
 }
 
+/// Whether Insert is down, as of the last message this thread handled.
+#[cfg(windows)]
+fn insert_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_INSERT};
+    // SAFETY: takes no pointers.
+    unsafe { GetKeyState(i32::from(VK_INSERT)) < 0 }
+}
+
 /// Keep egui's keyboard gate and the viewport used for auto-fit in agreement.
 fn sync_window_focus(input: &mut egui::RawInput, native: Option<bool>) {
     if let Some(focused) = native.or(input.viewport().focused) {
@@ -1083,6 +1091,8 @@ impl eframe::App for App {
         #[cfg(not(windows))]
         let native = None;
         sync_window_focus(input, native);
+        #[cfg(windows)]
+        terminal::mark_insert_copies(&mut input.events, insert_down());
         terminal::before_frame(ctx);
         if ctx.memory(|m| m.top_modal_layer().is_none())
             && let Some(target) = self.history.keyboard(input, self.selected)
