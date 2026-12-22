@@ -57,25 +57,41 @@ pub fn input_sent(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp::<Option<Selection>>(selection_id(), None));
 }
 
+/// How things were when the frame began (see [`before_frame`]).
+#[derive(Clone, Copy, Default)]
+struct Before {
+    /// A dialog, menu or popup was open.
+    covered: bool,
+    /// The keys held; the frame's events say what changes (`Event::ModifiersChanged`).
+    modifiers: egui::Modifiers,
+}
+
 /// Call before each frame, with the state the frame before left (eframe's `raw_input_hook`):
 /// the key or click that closes a menu or dialog does so before the pane is drawn.
 pub fn before_frame(ctx: &egui::Context) {
-    let open = overlay_open(ctx);
-    ctx.data_mut(|d| d.insert_temp(overlay_id(), open));
+    let before = Before {
+        covered: overlay_open(ctx),
+        modifiers: ctx.input(|i| i.modifiers),
+    };
+    ctx.data_mut(|d| d.insert_temp(before_id(), before));
+}
+
+fn before(ctx: &egui::Context) -> Before {
+    ctx.data(|d| d.get_temp(before_id())).unwrap_or_default()
 }
 
 /// Whether a dialog, menu or popup is open, or was when this frame began: what is typed,
 /// pasted or clicked is its, never the session's.
 pub fn covered(ctx: &egui::Context) -> bool {
-    overlay_open(ctx) || ctx.data(|d| d.get_temp(overlay_id())).unwrap_or(false)
+    overlay_open(ctx) || before(ctx).covered
 }
 
 fn overlay_open(ctx: &egui::Context) -> bool {
     egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some())
 }
 
-fn overlay_id() -> Id {
-    pane_id().with("overlay")
+fn before_id() -> Id {
+    pane_id().with("before")
 }
 
 /// Where the pane keeps its [`Selection`].
@@ -183,6 +199,8 @@ pub fn show(
         .flatten();
     let double_click = ui.ctx().options(|o| o.input_options.max_double_click_delay);
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    // A character carries no modifiers: the ones held when it came.
+    let mut mods = before(ui.ctx()).modifiers;
     ui.input(|i| {
         let report = |out: &mut Vec<u8>, action, at: (u16, u16), m: &egui::Modifiers| {
             let mods = Mods {
@@ -195,6 +213,12 @@ pub fn show(
             }
         };
         for ev in &i.events {
+            match ev {
+                Event::ModifiersChanged(m) => mods = *m,
+                Event::Key { modifiers, .. } => mods = *modifiers,
+                Event::WindowFocused(false) => mods = Default::default(),
+                _ => {}
+            }
             let file = match ev {
                 Event::PointerButton {
                     pos,
@@ -383,7 +407,7 @@ pub fn show(
                     }
                 }
                 _ if typing && !offline => {
-                    if let Some(bytes) = event_bytes(ev, app_cursor, bracketed) {
+                    if let Some(bytes) = event_bytes(ev, mods, app_cursor, bracketed) {
                         out.input.extend(bytes);
                     }
                 }
@@ -394,6 +418,14 @@ pub fn show(
     if covered(ui.ctx()) {
         out.input.clear();
         mouse.held = None;
+    } else if typing && !offline {
+        // Sent as Ctrl+_ above: egui must not take it as Ctrl+minus too, and zoom out.
+        ui.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                egui::Key::Minus,
+            )
+        });
     }
     if !reporting {
         mouse = MouseState::default();
@@ -963,6 +995,9 @@ pub fn key_bytes(key: egui::Key, m: egui::Modifiers, app_cursor: bool) -> Option
         _ if !m.ctrl || m.alt => return None,
         K::Space => return Some(vec![0]),
         K::C | K::V | K::X => return None,
+        // egui has no key for `_` and `^`: it names the key they are on (of a US keyboard).
+        K::Minus if m.shift => return encode_ctrl('_').map(|b| vec![b]),
+        K::Num6 if m.shift => return encode_ctrl('^').map(|b| vec![b]),
         _ => {
             let mut chars = key.symbol_or_name().chars();
             return match (chars.next(), chars.next()) {
@@ -979,10 +1014,17 @@ pub fn key_bytes(key: egui::Key, m: egui::Modifiers, app_cursor: bool) -> Option
     Some(encode_key(named, mods, app_cursor))
 }
 
-/// Bytes an input event sends to the session: text as UTF-8, paste (bracketed if the program
-/// asked for it), Ctrl+C as interrupt, Ctrl+X as 0x18, key presses via [`key_bytes`].
-pub fn event_bytes(ev: &Event, app_cursor: bool, bracketed: bool) -> Option<Vec<u8>> {
+/// Bytes an input event sends to the session: text as UTF-8 (after ESC with Alt in `mods`, the
+/// keys held; Ctrl+Alt is AltGr), paste (bracketed if the program asked for it), Ctrl+C as
+/// interrupt, Ctrl+X as 0x18, key presses via [`key_bytes`].
+pub fn event_bytes(
+    ev: &Event,
+    mods: egui::Modifiers,
+    app_cursor: bool,
+    bracketed: bool,
+) -> Option<Vec<u8>> {
     match ev {
+        Event::Text(text) if mods.alt && !mods.ctrl => Some(format!("\x1b{text}").into_bytes()),
         Event::Text(text) => Some(text.as_bytes().to_vec()),
         Event::Paste(text) => Some(encode_paste(text, bracketed)),
         Event::Copy => Some(vec![0x03]),
@@ -1049,32 +1091,51 @@ mod tests {
     #[test]
     fn text_event_passes_utf8_through() {
         assert_eq!(
-            event_bytes(&Event::Text("✻é🙂".into()), false, false),
+            event_bytes(&Event::Text("✻é🙂".into()), Modifiers::NONE, false, false),
             Some("✻é🙂".as_bytes().to_vec())
         );
     }
 
     #[test]
     fn copy_is_interrupt() {
-        assert_eq!(event_bytes(&Event::Copy, false, false), Some(vec![3]));
+        assert_eq!(
+            event_bytes(&Event::Copy, Modifiers::NONE, false, false),
+            Some(vec![3])
+        );
     }
 
     #[test]
     fn cut_paste_and_keys() {
-        assert_eq!(event_bytes(&Event::Cut, false, false), Some(vec![0x18]));
         assert_eq!(
-            event_bytes(&Event::Paste("a\nb".into()), false, true),
+            event_bytes(&Event::Cut, Modifiers::NONE, false, false),
+            Some(vec![0x18])
+        );
+        assert_eq!(
+            event_bytes(&Event::Paste("a\nb".into()), Modifiers::NONE, false, true),
             Some(b"\x1b[200~a\rb\x1b[201~".to_vec())
         );
         assert_eq!(
-            event_bytes(&key(egui::Key::ArrowUp, Modifiers::NONE, true), true, false),
+            event_bytes(
+                &key(egui::Key::ArrowUp, Modifiers::NONE, true),
+                Modifiers::NONE,
+                true,
+                false
+            ),
             Some(b"\x1bOA".to_vec())
         );
         assert_eq!(
-            event_bytes(&key(egui::Key::Enter, Modifiers::NONE, false), false, false),
+            event_bytes(
+                &key(egui::Key::Enter, Modifiers::NONE, false),
+                Modifiers::NONE,
+                false,
+                false
+            ),
             None
         );
-        assert_eq!(event_bytes(&Event::PointerGone, false, false), None);
+        assert_eq!(
+            event_bytes(&Event::PointerGone, Modifiers::NONE, false, false),
+            None
+        );
     }
 
     #[test]
@@ -1111,6 +1172,57 @@ mod tests {
             key_bytes(egui::Key::Escape, Modifiers::NONE, false),
             Some(vec![0x1b])
         );
+    }
+
+    #[test]
+    fn alt_sends_escape_before_the_character_once() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        let text = |t: &str| Event::Text(t.into());
+        let mods = |m| Event::ModifiersChanged(m);
+        pane_frame(&ctx, &mut screen, vec![]);
+        // egui-winit reports the key and then, unless Ctrl is down, its text.
+        let alt_b = || vec![key(egui::Key::B, Modifiers::ALT, true), text("b")];
+        let mut pressed = vec![mods(Modifiers::ALT)];
+        pressed.extend(alt_b());
+        assert_eq!(pane_frame(&ctx, &mut screen, pressed), b"\x1bb");
+        // Held into the next frames; a character without a key of its own is text only.
+        assert_eq!(pane_frame(&ctx, &mut screen, alt_b()), b"\x1bb");
+        let last = vec![text("é"), mods(Modifiers::NONE), text("é")];
+        assert_eq!(
+            pane_frame(&ctx, &mut screen, last),
+            "\x1béé".as_bytes().to_vec()
+        );
+        assert_eq!(pane_frame(&ctx, &mut screen, vec![text("b")]), b"b");
+        // AltGr is no Alt to winit on some layouts, and Ctrl+Alt on others: the character stays.
+        let altgr = Modifiers::CTRL | Modifiers::ALT;
+        let at = vec![mods(altgr), key(egui::Key::Q, altgr, true), text("@")];
+        assert_eq!(pane_frame(&ctx, &mut screen, at), b"@");
+    }
+
+    #[test]
+    fn ctrl_punctuation_sends_its_control_byte_and_does_not_zoom() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let shifted = ctrl | Modifiers::SHIFT;
+        pane_frame(&ctx, &mut screen, vec![]);
+        // `_` and `^` have no egui key: egui-winit names the key they are on.
+        for (k, m, byte) in [
+            (egui::Key::Slash, ctrl, 0x1f),
+            (egui::Key::Minus, shifted, 0x1f),
+            (egui::Key::Num6, shifted, 0x1e),
+        ] {
+            let got = pane_frame(&ctx, &mut screen, vec![key(k, m, true)]);
+            assert_eq!(got, [byte], "{k:?}");
+        }
+        pane_frame(&ctx, &mut screen, vec![]);
+        assert_eq!(ctx.zoom_factor(), 1.0);
+        // Ctrl+minus still zooms.
+        let minus = vec![key(egui::Key::Minus, ctrl, true)];
+        assert!(pane_frame(&ctx, &mut screen, minus).is_empty());
+        pane_frame(&ctx, &mut screen, vec![]);
+        assert!(ctx.zoom_factor() < 1.0);
     }
 
     #[test]
@@ -1334,6 +1446,7 @@ mod tests {
         screen: &mut Screen,
         mut raw: egui::RawInput,
     ) -> (Vec<u8>, egui::FullOutput) {
+        before_frame(ctx);
         raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0)));
         let mut input = Vec::new();
         // egui may run more than one pass; only the first one gets the events.
