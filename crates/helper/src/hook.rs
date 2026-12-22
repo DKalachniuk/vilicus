@@ -641,8 +641,30 @@ fn is_program(exe: &Path, name: &str) -> bool {
     file.is_some_and(|file| file.strip_suffix(" (deleted)").unwrap_or(file) == name)
 }
 
+/// The Codex CLI that `shell` started, directly or through the npm launcher (node), which stays
+/// its parent unless node can replace itself with it. The hooks report the CLI's own process.
+#[cfg(any(unix, test))]
+fn below_launcher<P: Copy>(
+    shell: P,
+    only_child: impl Fn(P) -> Option<P>,
+    is_node: impl Fn(P) -> bool,
+) -> Option<P> {
+    let child = only_child(shell)?;
+    if is_node(child) {
+        only_child(child)
+    } else {
+        Some(child)
+    }
+}
+
 #[cfg(unix)]
-pub(crate) fn codex_process((shell, started): (u32, u64)) -> Option<(u32, u64)> {
+pub(crate) fn codex_process(shell: (u32, u64)) -> Option<(u32, u64)> {
+    below_launcher(shell, only_child, |(pid, _)| runs(pid, "node"))
+}
+
+/// The one process that process `shell`, started at `started`, is the parent of.
+#[cfg(unix)]
+fn only_child((shell, started): (u32, u64)) -> Option<(u32, u64)> {
     if !crate::claude::process_running(shell, started) {
         return None;
     }
@@ -694,6 +716,23 @@ mod tests {
         assert!(is("/opt/codex/bin/codex (deleted)"));
         assert!(!is("/opt/codex/bin/codex-helper"));
         assert!(!is("/opt/codex (deleted)/bin/node"));
+    }
+
+    #[test]
+    fn codex_is_found_below_its_npm_launcher() {
+        // Process 1 is the shell, 2 what it started, 3 what that started.
+        let find = |processes: u32, node: u32| {
+            below_launcher(
+                1,
+                |pid| (pid < processes).then_some(pid + 1),
+                |pid| pid == node,
+            )
+        };
+        assert_eq!(find(1, 0), None);
+        assert_eq!(find(2, 0), Some(2), "started directly");
+        assert_eq!(find(3, 0), Some(2), "what Codex itself starts is not it");
+        assert_eq!(find(3, 2), Some(3), "below node");
+        assert_eq!(find(2, 2), None, "node has not started it yet");
     }
 
     #[test]
