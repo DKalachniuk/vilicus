@@ -104,28 +104,56 @@ fn split_command(cmd: &str) -> Vec<String> {
     tokens
 }
 
-/// The data of `value` under `key`; `None` when it does not exist.
+/// The text of `value` under `key` (`HKCU\...`); `None` when it does not exist or is no
+/// `REG_SZ`. Read through the API: `reg.exe` prints in the console's code page, which can't
+/// hold every path.
+#[cfg(windows)]
 pub fn read(key: &str, value: &str) -> io::Result<Option<String>> {
-    let out = reg_output(&["query", key, "/v", value])?;
-    if !out.status.success() {
-        return Ok(None);
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE,
+        },
+        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let subkey = key
+        .strip_prefix(r"HKCU\")
+        .ok_or_else(|| io::Error::other(format!("not a key of this user: {key}")))?;
+    let (subkey, value) = (wide(subkey), wide(value));
+    let mut data = vec![0u16; 512];
+    loop {
+        let mut bytes = (data.len() * 2) as u32;
+        // SAFETY: NUL-terminated names and a buffer of the size given; all outlive the call.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        match status {
+            // The text ends at its NUL, which the call always adds.
+            ERROR_SUCCESS => {
+                let len = data.iter().position(|&u| u == 0).unwrap_or(data.len());
+                return String::from_utf16(&data[..len])
+                    .map(Some)
+                    .map_err(io::Error::other);
+            }
+            ERROR_FILE_NOT_FOUND | ERROR_UNSUPPORTED_TYPE => return Ok(None),
+            // `bytes` is the size needed; double it at least, as the value may grow meanwhile.
+            ERROR_MORE_DATA => data.resize((bytes as usize / 2 + 1).max(data.len() * 2), 0),
+            e => return Err(io::Error::from_raw_os_error(e as i32)),
+        }
     }
-    Ok(parse_reg_query(
-        &String::from_utf8_lossy(&out.stdout),
-        value,
-    ))
 }
 
-/// The data after `REG_SZ` on the `reg query` line whose first word is `value`.
-fn parse_reg_query(output: &str, value: &str) -> Option<String> {
-    output.lines().find_map(|line| {
-        let rest = line.trim_start().strip_prefix(value)?;
-        if !rest.starts_with(char::is_whitespace) {
-            return None;
-        }
-        let data = rest.trim_start().strip_prefix("REG_SZ")?;
-        Some(data.trim().to_string())
-    })
+#[cfg(not(windows))]
+pub fn read(_key: &str, _value: &str) -> io::Result<Option<String>> {
+    Err(io::Error::other("only supported on Windows"))
 }
 
 pub fn write(key: &str, value: &str, cmd: &str) -> io::Result<()> {
@@ -689,24 +717,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_reg_query_finds_the_value() {
-        let out = [
-            "",
-            r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run",
-            r#"    Vilicus    REG_SZ    "C:\v\vilicus.exe" background"#,
-            "",
-        ]
-        .join("\r\n");
-        let out = out.as_str();
-        assert_eq!(
-            parse_reg_query(out, "Vilicus").as_deref(),
-            Some(r#""C:\v\vilicus.exe" background"#)
-        );
-        assert_eq!(parse_reg_query(out, "VilicusHelper"), None);
-        assert_eq!(parse_reg_query(out, "Other"), None);
-    }
-
-    #[test]
     fn options_of_old_and_new_commands() {
         assert_eq!(
             options_of(
@@ -843,6 +853,20 @@ mod tests {
         assert_eq!(
             config::load_or_create_token(&s.helper_toml()).unwrap(),
             ("abc".into(), false)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shell_path_with_any_letters_survives_the_migration() {
+        let s = Scratch::new("Letters");
+        let shell = r"C:\Users\Jürgen 日本\pwsh.exe";
+        let old = format!(r#""C:\old\vilicus-helper.exe" run --shell "{shell}""#);
+        write(&s.run, OLD_VALUE, &old).unwrap();
+        on_background_start(s.keys(), Path::new(EXE), &s.helper_toml()).unwrap();
+        assert_eq!(
+            config::load_options(&s.helper_toml()).unwrap(),
+            options(None, Some(shell))
         );
     }
 
