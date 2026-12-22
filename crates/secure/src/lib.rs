@@ -411,7 +411,9 @@ where
     ws.flush().await.map_err(ws_error)
 }
 
-/// The next sealed text of the join exchange, which must be `prefix` and 32 bytes in hex.
+/// The next sealed text of the join exchange, which must be `prefix` and 32 bytes in hex. That
+/// is always one frame: anyone can open a join connection, so a text in parts is refused at its
+/// first one instead of gathered.
 async fn receive_part<S>(
     ws: &mut S,
     opener: &mut Opener,
@@ -420,14 +422,10 @@ async fn receive_part<S>(
 where
     S: Stream<Item = Result<Message, WsError>> + Unpin,
 {
-    let text = loop {
-        let frame = next_binary(ws).await?;
-        if let Some(text) = opener.open(&frame)? {
-            break text;
-        }
-    };
-    text.strip_prefix(prefix)
-        .and_then(parse_hex32)
+    let frame = next_binary(ws).await?;
+    opener
+        .open(&frame)?
+        .and_then(|text| parse_hex32(text.strip_prefix(prefix)?))
         .ok_or_else(|| SecureError::Protocol(format!("expected {prefix} in the join exchange")))
 }
 
@@ -967,6 +965,48 @@ mod tests {
         assert!(
             matches!(initiator.map(|_| ()), Err(SecureError::Protocol(_))),
             "the initiator took a commitment for a nonce"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_join_exchange_text_in_parts_is_refused_at_its_first_part() {
+        // The far end sends one part flagged "more" and then nothing: anyone may open a join
+        // connection, so nothing is gathered for it, nor waited for.
+        let (mut client, server) = ws_pair().await;
+        let joiner = async move {
+            let (_, mut sealer, _) = noise_initiate(&mut client, Mode::Join)
+                .await
+                .expect("the Noise handshake");
+            let part = raw_frame(&mut sealer, b"\0commit:");
+            client
+                .send(Message::Binary(part.into()))
+                .await
+                .expect("send");
+            client
+        };
+        let (_client, responder) = within(joiner, accept(server, Mode::Join)).await;
+        assert!(
+            matches!(responder.map(|_| ()), Err(SecureError::Protocol(_))),
+            "the responder took a part"
+        );
+
+        let (client, mut server) = ws_pair().await;
+        let member = async move {
+            let first = next_binary(&mut server).await.expect("the first frame");
+            let (_, mut sealer, _) = noise_respond(&mut server, &first, Mode::Join)
+                .await
+                .expect("the Noise handshake");
+            let part = raw_frame(&mut sealer, b"\0nonce:");
+            server
+                .send(Message::Binary(part.into()))
+                .await
+                .expect("send");
+            server
+        };
+        let (initiator, _server) = within(dial(client, Mode::Join), member).await;
+        assert!(
+            matches!(initiator.map(|_| ()), Err(SecureError::Protocol(_))),
+            "the initiator took a part"
         );
     }
 
