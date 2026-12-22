@@ -145,6 +145,20 @@ mod imp {
         Ok(())
     }
 
+    /// Whether someone waits for `s` (its event exists only while a handle on it is open).
+    pub fn is_waited_for_named(prefix: &str, s: Signal) -> bool {
+        use windows_sys::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+        let wide: Vec<u16> = name(prefix, s).encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated string that outlives the call.
+        let handle = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            return false;
+        }
+        // SAFETY: the handle is ours and not used again.
+        unsafe { CloseHandle(handle) };
+        true
+    }
+
     /// [`reset`](super::reset) under `prefix`.
     pub fn reset_named(prefix: &str, s: Signal) -> io::Result<()> {
         with_event(prefix, s, ResetEvent)
@@ -226,7 +240,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{raise_held_named, raise_named, request_check, reset_named};
+pub use imp::{is_waited_for_named, raise_held_named, raise_named, request_check, reset_named};
 
 #[cfg(unix)]
 fn socket_path(prefix: &str, signal: Signal) -> io::Result<std::path::PathBuf> {
@@ -348,7 +362,9 @@ mod tests {
     fn manual_check_needs_a_listener_and_coalesces_pending_requests() {
         let p = prefix();
         assert!(request_check(&p).is_err());
+        assert!(!is_waited_for_named(&p, Signal::CheckUpdates));
         let worker = Waiter::new_named(&p, &[Signal::CheckUpdates]).unwrap();
+        assert!(is_waited_for_named(&p, Signal::CheckUpdates));
         request_check(&p).unwrap();
         request_check(&p).unwrap();
         assert_eq!(

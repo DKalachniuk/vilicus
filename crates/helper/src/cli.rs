@@ -405,8 +405,26 @@ fn background(args: RunArgs, console: bool, start_web: StartWeb) -> anyhow::Resu
             .context("missing helper state directory")?,
     )
     .context("protecting the helper state directory")?;
-    let Some(_instance) = instance::acquire().context("taking the single-instance lock")? else {
-        bail!("another vilicus background is already running");
+    let _instance = match instance::acquire().context("taking the single-instance lock")? {
+        Some(guard) => guard,
+        #[cfg(windows)]
+        None => {
+            let build = vilicus_build::current().map(|b| b.id);
+            match watch::stand_by(signal::PREFIX, build.as_ref(), watch::STAND_BY)
+                .context("waiting for the other background part")?
+            {
+                watch::StandBy::Serve(guard) => guard,
+                watch::StandBy::HandedOver => {
+                    log::line(
+                        "update: this build already runs in the background; leaving it to that",
+                    );
+                    return Ok(());
+                }
+                watch::StandBy::Refuse => bail!("another vilicus background is already running"),
+            }
+        }
+        #[cfg(unix)]
+        None => bail!("another vilicus background is already running"),
     };
     // Every keystroke and every byte of output passes through here, and this process has no
     // window: Windows would throttle it (see `power`).
@@ -538,6 +556,14 @@ fn background(args: RunArgs, console: bool, start_web: StartWeb) -> anyhow::Resu
             }
         };
         log::line(format!("{back} of {expected} session(s) back"));
+        // Before the signal: a second start of this build must see that it is up.
+        #[cfg(windows)]
+        let _up = vilicus_build::current().and_then(|build| {
+            watch::mark_up(signal::PREFIX, &build.id).unwrap_or_else(|e| {
+                log::line(format!("couldn't mark this build as up: {e}"));
+                None
+            })
+        });
         // The update watcher waits for this; never fail the start over it.
         #[cfg(windows)]
         if let Err(e) = signal::raise(Signal::Up) {

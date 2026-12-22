@@ -228,6 +228,12 @@ release build of the app takes ~1 min (ARM64 native).
   stamp `VILICUS-STAMP-v1|<id>|<0|1>|END` (helpers, apps and `build-release.ps1` scan other
   builds' files for it). In legacy peer transfers an `update_piece` at an unexpected offset
   ends the transfer with `broken` (apps abort with offset `u64::MAX`).
+- **Two starts of the new build:** between the old background part's end and the watcher's start
+  of the new one, a window can start the new build itself. The watcher's child then finds
+  `Local\VilicusHelper` held. While a watcher waits for `Up`, it stands by (`watch::stand_by`, at
+  most 25 s) until the other one is up with the same build (it holds `Local\VilicusUp-<build
+  id>`), raises `Up` again and exits 0. Such a build gets no trial: the watcher only follows its
+  own child. If the old part never ended, the rollback doesn't record the build as failed.
 - **Signed updates** ([signed updates](docs/signed-updates.md)):
   - Each Windows helper checks the latest stable GitHub Release at startup and every six hours.
     It verifies the manifest against `crates/release/publisher-keys.txt` before downloading the

@@ -148,7 +148,8 @@ pub fn run(args: &WatchArgs, times: &Times, ops: &mut impl Ops) -> Outcome {
         args.build.short(),
         args.exe.display()
     ));
-    if !ops.wait_old_gone(times.old_exit) {
+    let old_gone = ops.wait_old_gone(times.old_exit);
+    if !old_gone {
         // Never ended by us: the start then fails, the rollback leaves the old one running and
         // the machine still has a background part.
         log::line(format!(
@@ -161,7 +162,7 @@ pub fn run(args: &WatchArgs, times: &Times, ops: &mut impl Ops) -> Outcome {
         .watch_up()
         .and_then(|()| ops.start(&args.exe, &args.background_args()))
     {
-        return rollback(args, ops, format!("couldn't start: {e}"));
+        return rollback(args, ops, format!("couldn't start: {e}"), old_gone);
     }
     log::line("update: started the new background part, waiting for it to come up");
     if !ops.wait_up(times.up) {
@@ -169,7 +170,7 @@ pub fn run(args: &WatchArgs, times: &Times, ops: &mut impl Ops) -> Outcome {
             Some(code) => format!("stopped before it was up ({})", exit_text(code)),
             None => format!("didn't come up within {} s", times.up.as_secs()),
         };
-        return rollback(args, ops, reason);
+        return rollback(args, ops, reason, old_gone);
     }
     log::line(format!(
         "update: it is up, the trial of {} s starts",
@@ -193,14 +194,17 @@ pub fn run(args: &WatchArgs, times: &Times, ops: &mut impl Ops) -> Outcome {
                 secs % 60,
                 exit_text(code)
             );
-            rollback(args, ops, reason)
+            rollback(args, ops, reason, true)
         }
     }
 }
 
-fn rollback(args: &WatchArgs, ops: &mut impl Ops, reason: String) -> Outcome {
+/// `tried`: the old background part had ended, so the new build had its chance.
+fn rollback(args: &WatchArgs, ops: &mut impl Ops, reason: String, tried: bool) -> Outcome {
     log::line(format!("update: rolling back: {reason}"));
     ops.kill();
+    // Still there with our child gone: the new build could never have come up.
+    let blocked = !tried && !ops.wait_old_gone(Duration::ZERO);
     // Session hosts started during the trial may still use the failed exe: rename, not delete.
     let failed_exe = args
         .exe
@@ -251,7 +255,9 @@ fn rollback(args: &WatchArgs, ops: &mut impl Ops, reason: String) -> Outcome {
         build: args.build.as_str().to_owned(),
         reason: reason.clone(),
     };
-    if let Err(e) = update::record_failed(&args.failed_file, &failed) {
+    if blocked {
+        log::line("update: not recorded as failed: the old background part never ended");
+    } else if let Err(e) = update::record_failed(&args.failed_file, &failed) {
         log::line(format!("update: couldn't record the failed build: {e}"));
     }
     // Never the failed build: from its own path (this watcher's image) when it isn't back.
@@ -287,6 +293,71 @@ pub fn run_real(_args: &WatchArgs) {
 
 #[cfg(windows)]
 const POLL: Duration = Duration::from_millis(200);
+
+/// How long a background part that finds another one running stays while an update watcher
+/// waits: less than the watcher does ([`Times::REAL`]`.up`).
+#[cfg(windows)]
+pub const STAND_BY: Duration = Duration::from_secs(25);
+
+/// How long it stays after saying that its build is up: a watcher looks every [`POLL`], and one
+/// that found it ended before it saw the signal would roll back.
+#[cfg(windows)]
+const LINGER: Duration = Duration::from_secs(2);
+
+/// What a background part that finds another one running does (see [`stand_by`]).
+#[cfg(windows)]
+pub enum StandBy {
+    /// The other one ended: this one holds the lock now and serves.
+    Serve(crate::instance::Guard),
+    /// The other one runs the same build and is up: this one ends with exit code 0.
+    HandedOver,
+    /// An error, as without an update.
+    Refuse,
+}
+
+/// Held by a background part of `build` from the moment it is up, so that another one can tell
+/// that this very build runs already ([`stand_by`]).
+#[cfg(windows)]
+pub fn mark_up(prefix: &str, build: &BuildId) -> io::Result<Option<crate::instance::Guard>> {
+    crate::instance::acquire_named(&up_mark(prefix, build))
+}
+
+#[cfg(windows)]
+fn up_mark(prefix: &str, build: &BuildId) -> String {
+    format!("{prefix}Up-{}", build.as_str())
+}
+
+/// For a background part of `build` that finds another one running. In the moment between the
+/// old one's end and the watcher's start of the new one, the window (or the logon entry) may
+/// have started the new build itself. The watcher's own start of it must not fail then: any
+/// watcher, also an older build's, would take that for a failed build and roll it back.
+///
+/// So while a watcher waits, this waits (for at most `within`) until the other one has ended or
+/// is up with this same build. Then it says so again (the watcher may have missed it) and stays
+/// long enough for the watcher to notice before exit code 0.
+#[cfg(windows)]
+pub fn stand_by(prefix: &str, build: Option<&BuildId>, within: Duration) -> io::Result<StandBy> {
+    use crate::signal::{self, Signal};
+    let deadline = Instant::now() + within;
+    while signal::is_waited_for_named(prefix, Signal::Up) {
+        if let Some(guard) = crate::instance::acquire_named(&format!("{prefix}Helper"))? {
+            return Ok(StandBy::Serve(guard));
+        }
+        if let Some(build) = build
+            && crate::instance::exists(&up_mark(prefix, build))?
+        {
+            signal::raise_named(prefix, Signal::Up)?;
+            std::thread::sleep(LINGER);
+            return Ok(StandBy::HandedOver);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(POLL.min(left));
+    }
+    Ok(StandBy::Refuse)
+}
 
 /// The production [`Ops`]: keeps the `Child` it started and only ever ends that one.
 #[cfg(windows)]
@@ -395,6 +466,84 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         args: WatchArgs,
+    }
+
+    #[cfg(windows)]
+    mod standing_by {
+        use super::*;
+        use crate::{
+            instance::acquire_named,
+            signal::{Signal, Waiter},
+        };
+
+        /// Names of this test only.
+        fn prefix(test: &str) -> String {
+            format!(r"Local\VilicusTest{}{test}", std::process::id())
+        }
+
+        const LONG: Duration = Duration::from_secs(30);
+
+        #[test]
+        fn without_a_watcher_a_second_background_part_is_refused_at_once() {
+            let p = prefix("Plain");
+            let _other = acquire_named(&format!("{p}Helper")).unwrap().unwrap();
+            let _up = mark_up(&p, &build()).unwrap();
+            let began = Instant::now();
+            let found = stand_by(&p, Some(&build()), LONG).unwrap();
+            assert!(matches!(found, StandBy::Refuse));
+            assert!(began.elapsed() < Duration::from_secs(5));
+        }
+
+        #[test]
+        fn the_same_build_already_up_is_a_hand_over() {
+            let p = prefix("HandOver");
+            let _other = acquire_named(&format!("{p}Helper")).unwrap().unwrap();
+            // The watcher, which didn't wait yet when the other one came up.
+            let watcher = Waiter::new_named(&p, &[Signal::Up]).unwrap();
+            let _up = mark_up(&p, &build()).unwrap();
+            let (seen, handed_over) = std::thread::scope(|s| {
+                let child = s.spawn(|| {
+                    let found = stand_by(&p, Some(&build()), LONG).unwrap();
+                    matches!(found, StandBy::HandedOver)
+                });
+                let seen = watcher.wait(Some(LONG));
+                // Still there when the watcher looks, so it sees "up", then exit code 0.
+                assert!(!child.is_finished());
+                (seen, child.join().unwrap())
+            });
+            assert_eq!(seen, Some(Signal::Up));
+            assert!(handed_over);
+        }
+
+        #[test]
+        fn a_background_part_that_ends_is_replaced() {
+            let p = prefix("Ends");
+            let other = acquire_named(&format!("{p}Helper")).unwrap().unwrap();
+            let _watcher = Waiter::new_named(&p, &[Signal::Up]).unwrap();
+            std::thread::scope(|s| {
+                let child = s.spawn(|| {
+                    let found = stand_by(&p, Some(&build()), LONG).unwrap();
+                    matches!(found, StandBy::Serve(_))
+                });
+                std::thread::sleep(Duration::from_millis(500));
+                assert!(!child.is_finished(), "it didn't wait");
+                drop(other);
+                assert!(child.join().unwrap());
+            });
+        }
+
+        #[test]
+        fn another_build_is_no_hand_over() {
+            let p = prefix("OtherBuild");
+            let _other = acquire_named(&format!("{p}Helper")).unwrap().unwrap();
+            let watcher = Waiter::new_named(&p, &[Signal::Up]).unwrap();
+            let old = BuildId::parse("20261124T120000Z-0000000").unwrap();
+            let _up = mark_up(&p, &old).unwrap();
+            let within = Duration::from_millis(500);
+            let found = stand_by(&p, Some(&build()), within).unwrap();
+            assert!(matches!(found, StandBy::Refuse));
+            assert_eq!(watcher.wait(Some(Duration::ZERO)), None);
+        }
     }
 
     /// Scripted answers and a record of the calls. Each `*_results` answers its calls in
@@ -553,6 +702,8 @@ mod tests {
         assert!(ops.calls[2].starts_with("start "));
         // The old part keeps running: the Ops has no way to end it, only the current child.
         assert_eq!(ops.starts(), 2);
+        // The new build had no chance to come up, so it isn't recorded as failed.
+        assert!(update::read_failed(&a.failed_file).is_empty());
     }
 
     #[test]
