@@ -44,6 +44,10 @@ Friday) also work. When both day of month and day of week are restricted, a day 
 runs. A missed time runs once when the helper resumes, like a missed interval. Cron schedules
 need an updated helper; the app and MCP refuse them for older ones.
 
+When the clocks change, a schedule that names its hours goes by the local time: a time skipped in
+spring runs once, right after the change, and one that comes twice in autumn runs the first time
+only. A schedule for every hour, such as `*/15 * * * *`, keeps its pace through both changes.
+
 Select a saved schedule and click **Run now** to request a single pass, even with **Enabled**
 cleared. The controller must be on and controllers must be resumed. A busy destination holds
 the request until it is ready. Repeated requests while pending coalesce. An early manual run

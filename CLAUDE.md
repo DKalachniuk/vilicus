@@ -425,6 +425,9 @@ release build of the app takes ~1 min (ARM64 native).
     cron to them (`sets_cron`), and MCP stores 1440 minutes as the fallback. Windows that didn't
     announce `cron_schedules` drop the field when saving a whole list: `server::keep_cron` puts
     the stored expression back. A patch's empty `cron` clears it.
+  - **Cron and daylight saving** (`scheduler::next_cron`): an expression that names every hour
+    follows real time; any other goes by the local time (a skipped time is due right after the
+    gap, a repeated one the first time only).
   - **Workers and schedules:** worker sessions have the scheduler MCP tools for the root
     controller on their machine (default) and their own project's controller (`project`).
   - **`vilicus mcp`:** dispatched before everything else in `main.rs`; writes only JSON-RPC to
