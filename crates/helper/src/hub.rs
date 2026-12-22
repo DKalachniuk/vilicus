@@ -18,7 +18,7 @@ use tokio::sync::{Semaphore, SemaphorePermit, broadcast, oneshot, watch};
 use uuid::Uuid;
 use vilicus_protocol::{
     AgentProvider, Allowance, ClaudeRole, ClaudeSpawn, ClaudeState, ControllerInfo,
-    ControllerSettings, DesktopState, FeedAuthor, FeedEntry, FeedKind, JoinRequestInfo,
+    ControllerSettings, DesktopState, FeedAuthor, FeedEntry, FeedKind, JoinRequestInfo, MemberInfo,
     MessageFrom, NeedsYouNote, NewEntry, PeerMsg, ProjectInfo, SessionInfo, SessionStatus,
     SessionTurns,
 };
@@ -1437,6 +1437,67 @@ impl Hub {
         drop(guard);
         self.network_changed.send_modify(|n| *n += 1);
         true
+    }
+
+    /// Takes on the network this machine was let into (`NetworkState::adopt`), saved first: if
+    /// that fails, nothing changes and the error comes back (a network that isn't saved would be
+    /// gone at the next start, and `was_member` with it). Blocking.
+    pub(crate) fn adopt_network(
+        &self,
+        network_id: Uuid,
+        key: NetworkKey,
+        members: &[MemberInfo],
+    ) -> Result<(), String> {
+        {
+            let mut guard = self.network.lock().unwrap();
+            let state = guard.as_mut().ok_or("this machine has no network")?;
+            let mut next = state.clone();
+            next.adopt(network_id, key, members);
+            self.save_network(&next)?;
+            *state = next;
+        }
+        self.network_changed.send_modify(|n| *n += 1);
+        Ok(())
+    }
+
+    /// Writes the membership file with `was_member` set, before the key is given to a machine
+    /// that is let in: whatever happens next, a restart never takes this machine for one that
+    /// never had another member. Why not, if it can't: then the key must not go out. In memory
+    /// nothing changes: the next change made there writes the file as it is (see also
+    /// `save_network_as_is`). Blocking.
+    pub(crate) fn save_as_member(&self) -> Result<(), String> {
+        let guard = self.network.lock().unwrap();
+        let mut next = guard.clone().ok_or("this machine has no network")?;
+        next.was_member = true;
+        self.save_network(&next)
+    }
+
+    /// Writes the membership file as the membership is now (a machine let in didn't take the
+    /// network after `save_as_member`). A failure is only logged: the file then says this machine
+    /// had a member, which refuses more, never less. Blocking.
+    pub(crate) fn save_network_as_is(&self) {
+        let guard = self.network.lock().unwrap();
+        if let Some(state) = guard.as_ref() {
+            let _ = self.save_network(state);
+        }
+    }
+
+    /// Saves `state`, under the network lock; refused while a Reset switches networks (the file
+    /// holds the new one already).
+    fn save_network(&self, state: &NetworkState) -> Result<(), String> {
+        let Some(cfg) = &self.cfg.network else {
+            return Err("this machine has no network".to_owned());
+        };
+        if self.saves_held.load(Ordering::Relaxed) {
+            return Err("this machine is leaving its network".to_owned());
+        }
+        crate::network::save(&cfg.file, state).map_err(|e| {
+            log::line(format!(
+                "can't save the network file {}: {e}",
+                cfg.file.display()
+            ));
+            format!("can't save the network ({e})")
+        })
     }
 
     pub(crate) fn update_config(&self) -> Option<&UpdateConfig> {

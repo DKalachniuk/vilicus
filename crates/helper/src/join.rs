@@ -9,8 +9,8 @@
 //!   `join_timeout` send `join_cancel` (once confirmed, it listens `VERDICT_GRACE` longer for
 //!   the member's verdict, and a verdict already received wins over a cancel). On `admitted`
 //!   (taken only after `join_confirm`) this machine takes on the network (keeping its machine
-//!   id and its sessions), saves it and answers `join_adopted`; the links start through the
-//!   network watch. Anything else from the member ends the ask, but a type this build doesn't
+//!   id and its sessions) once it is saved, and answers `join_adopted`; if it can't be saved,
+//!   the ask ends without joining. The links start through the network watch. Anything else from the member ends the ask, but a type this build doesn't
 //!   know and a ping: those are ignored, and never hold up a cancel or the deadline. The end
 //!   is shown first; the last message (`join_cancel` or `join_adopted`) and the close follow,
 //!   so that a member that doesn't read can't hold the end up either.
@@ -24,7 +24,8 @@
 //!   windows (`join_requests`) and sent to every linked member (`join_request`), which show it
 //!   on theirs. It completes only when a member approved it **and** the asking machine
 //!   confirmed the code, in either order, before `join_timeout` (the deadline wins a tie): the
-//!   asking machine gets `admitted` (the network id, the key and the members), and is added
+//!   asking machine gets `admitted` (the network id, the key and the members; only once the
+//!   file here says this machine had a member, else `refused`), and is added
 //!   only once it answers `join_adopted` (within `SEND_TIMEOUT`), and only if this machine is
 //!   still in that network. A deny (before admission starts, after an approval too) or the
 //!   timeout gives `refused`, and so does a Reset of this machine (`Joins::reset`), which also
@@ -113,6 +114,8 @@ const OVER: &str = "this request to join is over";
 const NO_ANSWER: &str = "no answer in time";
 const CANCELLED: &str = "cancelled";
 const STOPPED: &str = "this machine's background part stopped";
+/// What an asking machine is told when the member it asked can't save its membership file.
+const UNSAVED: &str = "the other machine can't save its network file now";
 /// What an asking machine is told when the member it asked leaves its network (Reset).
 const LEFT: &str = "this member left its network";
 
@@ -568,6 +571,10 @@ enum Outcome {
     },
     /// It got the network but never said it took it: not added here.
     NotAdopted,
+    /// The membership file can't be saved here, so it never got the network.
+    Unsaved {
+        why: String,
+    },
     Denied {
         by: String,
     },
@@ -681,6 +688,7 @@ pub(crate) async fn serve(
         Outcome::NotAdopted => format!(
             "{name} was let in (approved) but never said it took the network; not added here"
         ),
+        Outcome::Unsaved { why } => format!("{name} was not let in: {why}"),
         Outcome::Denied { by } => format!("{name}'s request to join was denied on {by}"),
         Outcome::Expired => format!("{name}'s request to join got no answer in time"),
         Outcome::Cancelled => format!("{name} gave up its request to join"),
@@ -837,12 +845,23 @@ impl Held<'_> {
             }
             None => return Outcome::Gone,
         };
+        // Before the key goes out: a machine that gave it away must not come back from a
+        // restart as one that never had another member (it would take tokens from anywhere).
+        let hub = Arc::clone(self.hub);
+        if let Err(why) = blocking(move || hub.save_as_member()).await {
+            let refused = PeerMsg::Refused {
+                reason: UNSAVED.to_owned(),
+            };
+            let _ = send(self.ws, self.sealer, &refused).await;
+            return Outcome::Unsaved { why };
+        }
         let admitted = PeerMsg::Admitted {
             network_id,
             key,
             members,
         };
         if send(self.ws, self.sealer, &admitted).await.is_err() {
+            self.not_let_in().await;
             return Outcome::Gone;
         }
         let adopted = async {
@@ -860,6 +879,7 @@ impl Held<'_> {
             _ = stop.recv() => false,
         };
         if !adopted {
+            self.not_let_in().await;
             return Outcome::NotAdopted;
         }
         let hub = Arc::clone(self.hub);
@@ -870,6 +890,13 @@ impl Held<'_> {
             return Outcome::Reset;
         }
         Outcome::Admitted { by }
+    }
+
+    /// The asking machine didn't take the network: the file says again what holds here (see
+    /// `Hub::save_as_member`).
+    async fn not_let_in(&self) {
+        let hub = Arc::clone(self.hub);
+        blocking(move || hub.save_network_as_is()).await;
     }
 }
 
@@ -1096,13 +1123,14 @@ async fn asking(
                         let why = format!("{to} answered before the codes were compared");
                         break (ended(&why), None);
                     }
-                    break match adopt(hub, network_id, &key, members).await {
+                    break match adopt(hub, network_id, &key, members, &to).await {
                         // The member adds this machine only once it hears `join_adopted`; if
                         // that gets lost, this machine's links add it (it holds the key now).
-                        Some(members) => {
+                        Ok(members) => {
                             (JoinProgress::Joined { members }, Some(PeerMsg::JoinAdopted))
                         }
-                        None => (ended(&format!("{to} sent a broken network key")), None),
+                        // Not taken: the member hears so, and doesn't add this machine.
+                        Err(why) => (ended(&why), cancel),
                     };
                 }
                 Ok(Some(PeerMsg::Refused { reason })) => break (ended(&printable(&reason)), None),
@@ -1163,22 +1191,22 @@ impl Leftover {
     }
 }
 
-/// Takes on the network the member let this machine into, and saves it: how many members it
-/// has now; `None` if the key is broken.
+/// Takes on the network member `to` let this machine into, saved first: how many members it
+/// has now, or why it didn't (a broken key, or a network file that can't be saved).
 async fn adopt(
     hub: &Arc<Hub>,
     network_id: Uuid,
     key: &str,
     members: Vec<MemberInfo>,
-) -> Option<usize> {
-    let key = NetworkKey::from_hex(key)?;
+    to: &str,
+) -> Result<usize, String> {
+    let key = NetworkKey::from_hex(key).ok_or_else(|| format!("{to} sent a broken network key"))?;
     let hub = Arc::clone(hub);
-    let count = blocking(move || {
-        hub.network_mut(|s| s.adopt(network_id, key, &members));
-        hub.with_network(|s| s.members.len())
+    blocking(move || {
+        hub.adopt_network(network_id, key, &members)?;
+        Ok(hub.with_network(|s| s.members.len()).unwrap_or(1))
     })
-    .await;
-    Some(count.unwrap_or(1))
+    .await
 }
 
 // --- Deciding -------------------------------------------------------------------------------

@@ -1411,3 +1411,102 @@ async fn a_member_that_keeps_talking_cannot_hold_an_ask_open() {
         assert!(n.state().is_alone());
     }
 }
+
+/// Two machines that never had another member, their files `alpha.toml` and `november.toml`.
+async fn two_alone() -> (Node, Node, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let wait = Duration::from_secs(120);
+    let file = |name: &str| dir.path().join(format!("{name}.toml"));
+    let a = node("alpha", file("alpha"), scratch().await, wait);
+    let n = node("november", file("november"), scratch().await, wait);
+    (a, n, dir)
+}
+
+/// Makes every save of the membership file `name` in `dir` fail: a folder is in its place.
+fn block_saves(dir: &tempfile::TempDir, name: &str) {
+    let file = dir.path().join(name);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    std::fs::write(file.join("in-the-way"), "").unwrap();
+}
+
+/// `was_member` in the membership file `name` in `dir`.
+fn was_member_on_disk(dir: &tempfile::TempDir, name: &str) -> bool {
+    let arch = vilicus_build::Arch::current().as_str();
+    load_or_create(&dir.path().join(name), "unused", arch)
+        .unwrap()
+        .was_member
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joiner_that_cannot_save_the_network_has_not_joined() {
+    let (a, n, dir) = two_alone().await;
+    let (mut nw, mut aw) = (Window::of(&n).await, Window::of(&a).await);
+    let (_, request) = ask(&mut nw, &a, &mut aw).await;
+    let own_network = n.state().network_id;
+    block_saves(&dir, "november.toml");
+    aw.send(approve(request.id, 2)).await;
+    assert_eq!(aw.reply(2).await, Ok(()));
+    nw.send(ClientMsg::ConfirmJoin).await;
+    match nw.progress(is_over).await {
+        JoinProgress::Ended { reason } => {
+            assert!(reason.contains("can't save the network"), "{reason}");
+        }
+        other => panic!("N says it joined, but its file doesn't have the network: {other:?}"),
+    }
+    assert!(n.state().is_alone());
+    assert_eq!(n.state().network_id, own_network);
+    // A hears it at once, and doesn't list it.
+    eventually("the request over on A", Duration::from_secs(5), || {
+        a.hub.join_requests().is_empty()
+    })
+    .await;
+    assert!(a.state().is_alone(), "A added it anyway");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_cannot_save_lets_no_machine_in() {
+    let (a, n, dir) = two_alone().await;
+    let (mut nw, mut aw) = (Window::of(&n).await, Window::of(&a).await);
+    let (_, request) = ask(&mut nw, &a, &mut aw).await;
+    block_saves(&dir, "alpha.toml");
+    aw.send(approve(request.id, 2)).await;
+    assert_eq!(aw.reply(2).await, Ok(()));
+    nw.send(ClientMsg::ConfirmJoin).await;
+    match nw.progress(is_over).await {
+        JoinProgress::Ended { reason } => {
+            assert!(reason.contains("can't save"), "{reason}");
+        }
+        other => panic!("A let N in, but its file doesn't say it had a member: {other:?}"),
+    }
+    assert!(n.state().is_alone());
+    assert!(a.state().is_alone());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_file_says_was_member_before_the_key_goes_out() {
+    let (a, _n, dir) = two_alone().await;
+    let mut aw = Window::of(&a).await;
+    let (mut raw, _) = RawJoin::ask(a.addr, Uuid::new_v4(), "fickle").await;
+    let request = aw.requests(|r| !r.is_empty()).await.remove(0);
+    raw.send(&PeerMsg::JoinConfirm).await;
+    aw.send(approve(request.id, 2)).await;
+    assert_eq!(aw.reply(2).await, Ok(()));
+    let admitted = raw.next(TIMEOUT).await;
+    assert!(
+        matches!(admitted, Some(PeerMsg::Admitted { .. })),
+        "{admitted:?}"
+    );
+    assert!(
+        was_member_on_disk(&dir, "alpha.toml"),
+        "the key is out, and a restart now would take tokens from other computers again"
+    );
+    // It gives up instead: this machine still never had another member.
+    raw.send(&PeerMsg::JoinCancel).await;
+    eventually("the request over on A", WAIT, || {
+        a.hub.join_requests().is_empty()
+    })
+    .await;
+    assert!(!a.state().was_member);
+    assert!(!was_member_on_disk(&dir, "alpha.toml"));
+}

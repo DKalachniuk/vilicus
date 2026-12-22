@@ -25,7 +25,8 @@ Only the machine that joins asks. A machine that already has other members can't
 **Reset network…** first). A request nobody answers is gone after 120 seconds. One machine has
 at most one open request, a network at most three, and a member accepts at most 10 join
 attempts per 120 seconds. A machine that is still listed (it was reset while others were offline)
-may join again when it has no live link to the member.
+may join again when it has no live link to the member. If either machine can't save its network
+file, the request ends with that reason and nothing changes.
 
 **Join by address** (in the same place) asks the machine at an address you type
 (`100.64.0.5:7777`). Use it for machines that discovery can't reach, such as VPN-only machines:

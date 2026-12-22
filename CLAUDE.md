@@ -328,7 +328,9 @@ release build of the app takes ~1 min (ARM64 native).
   - **Joins:** only the joining machine asks; it completes only when a member pressed Approve and
     the joining window pressed Codes match (either order, 120 s). 1 request per joining machine,
     3 per network; a member takes at most 10 join-mode connections per rolling 120 s (any
-    outcome). A machine still listed may re-join when it has no live link here.
+    outcome). A machine still listed may re-join when it has no live link here. Both sides save
+    first: the asking machine joins only once `network.toml` holds the network, and a member
+    writes `was_member` before the key goes out (undone if the machine never takes it).
   - **Identity check and overlapping private addresses:** the same 192.168.x.x address can reach
     different members at home and at the office. Every try (links and windows) checks the machine
     id on the far end's `Hello` / `auth_ok`; a different id means "not this address", it is never
