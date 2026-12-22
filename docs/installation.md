@@ -233,6 +233,7 @@ download fails, Vilicus logs the error and tries again at the next check.
   `vilicus-failed-<time>.exe`, and the build is noted in `%APPDATA%\vilicus\update-failed.toml`.
   The sidebar shows `update to … failed: …` and the background part skips that build.
   Delete the file (or the entry) to allow it. Once it is up, a normal Quit (exit code 0) doesn't
-  count as a failure: nothing is rolled back or recorded.
+  count as a failure: nothing is rolled back or recorded. Nor does signing out, restarting or
+  shutting down Windows: that ends the trial, and the new build starts at the next logon.
 - **`vilicus build-info [FILE]`:** prints the build id, `published` or `not published`, and the
   processor type of `FILE` (default: this exe). Pipe it (`| Out-Host`) so PowerShell waits.

@@ -119,6 +119,11 @@ pub trait Ops {
     fn wait_exit(&mut self, within: Duration) -> Option<Option<u32>>;
     /// Ends the current child if it still runs.
     fn kill(&mut self);
+    /// Whether the user is signing out or the computer shuts down: then Windows ends processes.
+    fn session_ending(&mut self) -> bool;
+    /// Puts `from` in the place of `to`, which ends up as `aside`, without a moment in which
+    /// nothing is called `to`. After an error everything is as it was.
+    fn replace(&mut self, from: &Path, to: &Path, aside: &Path) -> io::Result<()>;
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
     fn copy(&mut self, from: &Path, to: &Path) -> io::Result<()>;
 }
@@ -132,6 +137,18 @@ pub enum Outcome {
     RolledBack {
         reason: String,
     },
+    /// The user signs out or the computer shuts down: that ended the trial, not the new build.
+    SessionEnded,
+}
+
+/// [`Ops::replace`], also for an exe that runs: Windows refuses to put another file in its
+/// place, but not once it has a second name (a hard link; not every file system has them).
+#[cfg(windows)]
+fn replace_exe(from: &Path, to: &Path, aside: &Path) -> io::Result<()> {
+    std::fs::hard_link(to, aside)?;
+    std::fs::rename(from, to).inspect_err(|_| {
+        let _ = std::fs::remove_file(aside);
+    })
 }
 
 fn exit_text(code: Option<u32>) -> String {
@@ -201,6 +218,12 @@ pub fn run(args: &WatchArgs, times: &Times, ops: &mut impl Ops) -> Outcome {
 
 /// `tried`: the old background part had ended, so the new build had its chance.
 fn rollback(args: &WatchArgs, ops: &mut impl Ops, reason: String, tried: bool) -> Outcome {
+    if ops.session_ending() {
+        log::line(format!(
+            "update: Windows ends the user's session, nothing is put back: {reason}"
+        ));
+        return Outcome::SessionEnded;
+    }
     log::line(format!("update: rolling back: {reason}"));
     ops.kill();
     // Still there with our child gone: the new build could never have come up.
@@ -209,7 +232,48 @@ fn rollback(args: &WatchArgs, ops: &mut impl Ops, reason: String, tried: bool) -
     let failed_exe = args
         .exe
         .with_file_name(format!("vilicus-failed-{}.exe", update::file_stamp()));
-    let moved_aside = match ops.rename(&args.exe, &failed_exe) {
+    let back = put_back(args, ops, &failed_exe);
+    // Before the old build starts, so it reads the record.
+    let failed = FailedUpdate {
+        build: args.build.as_str().to_owned(),
+        reason: reason.clone(),
+    };
+    if blocked {
+        log::line("update: not recorded as failed: the old background part never ended");
+    } else if let Err(e) = update::record_failed(&args.failed_file, &failed) {
+        log::line(format!("update: couldn't record the failed build: {e}"));
+    }
+    // Never the failed build: from its own path (this watcher's image) when it isn't back.
+    let good = if back { &args.exe } else { &args.last_good };
+    match ops.start(good, &args.background_args()) {
+        Ok(()) => log::line(format!(
+            "update: started the last good build again from {}",
+            good.display()
+        )),
+        Err(e) => log::line(format!(
+            "update: couldn't start the last good build from {}: {e}",
+            good.display()
+        )),
+    }
+    Outcome::RolledBack { reason }
+}
+
+/// Puts the last good exe back under the exe's name and the failed one at `failed_exe`. False if
+/// that name holds the failed build still (e.g. one locked without delete sharing), or nothing.
+fn put_back(args: &WatchArgs, ops: &mut impl Ops, failed_exe: &Path) -> bool {
+    match ops.replace(&args.last_good, &args.exe, failed_exe) {
+        Ok(()) => {
+            log::line(format!(
+                "update: put the last good exe back; the new one is {}",
+                failed_exe.display()
+            ));
+            return true;
+        }
+        Err(e) => log::line(format!(
+            "update: couldn't replace the new exe in one step: {e}"
+        )),
+    }
+    let moved_aside = match ops.rename(&args.exe, failed_exe) {
         Ok(()) => {
             log::line(format!(
                 "update: moved the new exe to {}",
@@ -250,34 +314,16 @@ fn rollback(args: &WatchArgs, ops: &mut impl Ops, reason: String, tried: bool) -
             )),
         }
     }
-    // Before the old build starts, so it reads the record.
-    let failed = FailedUpdate {
-        build: args.build.as_str().to_owned(),
-        reason: reason.clone(),
-    };
-    if blocked {
-        log::line("update: not recorded as failed: the old background part never ended");
-    } else if let Err(e) = update::record_failed(&args.failed_file, &failed) {
-        log::line(format!("update: couldn't record the failed build: {e}"));
-    }
-    // Never the failed build: from its own path (this watcher's image) when it isn't back.
-    let good = if back { &args.exe } else { &args.last_good };
-    match ops.start(good, &args.background_args()) {
-        Ok(()) => log::line(format!(
-            "update: started the last good build again from {}",
-            good.display()
-        )),
-        Err(e) => log::line(format!(
-            "update: couldn't start the last good build from {}: {e}",
-            good.display()
-        )),
-    }
-    Outcome::RolledBack { reason }
+    back
 }
 
 /// The `update-watch` subcommand: the real watch. Always ends normally.
 #[cfg(windows)]
 pub fn run_real(args: &WatchArgs) {
+    // Before the background part (0x280, the default): the watcher must not see it end and take
+    // that for a failure. 0x3FF is the highest level a program may take.
+    // SAFETY: plain call. A failure leaves the order open; `session_ending` still tells.
+    unsafe { windows_sys::Win32::System::Threading::SetProcessShutdownParameters(0x3FF, 0) };
     let mut ops = WindowsOps {
         token: std::env::var("VILICUS_TOKEN").ok(),
         ..Default::default()
@@ -448,6 +494,16 @@ impl Ops for WindowsOps {
         }
     }
 
+    fn session_ending(&mut self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+        // SAFETY: this reads a system metric and has no pointer arguments.
+        unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+    }
+
+    fn replace(&mut self, from: &Path, to: &Path, aside: &Path) -> io::Result<()> {
+        replace_exe(from, to, aside)
+    }
+
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         std::fs::rename(from, to)
     }
@@ -554,6 +610,9 @@ mod tests {
         start_results: Vec<io::Result<()>>,
         rename_results: Vec<io::Result<()>>,
         copy_results: Vec<io::Result<()>>,
+        /// Whether `replace` works; if not (no hard links), the renames do it.
+        replaces: bool,
+        session_ending: bool,
         up: bool,
         exit: Option<Option<u32>>,
         /// Answer of `wait_exit(ZERO)`, asked after a failed `wait_up`.
@@ -582,6 +641,8 @@ mod tests {
                 start_results: Vec::new(),
                 rename_results: Vec::new(),
                 copy_results: Vec::new(),
+                replaces: false,
+                session_ending: false,
                 up: true,
                 exit: None,
                 exit_now: None,
@@ -635,6 +696,17 @@ mod tests {
         }
         fn kill(&mut self) {
             self.calls.push("kill".into());
+        }
+        fn session_ending(&mut self) -> bool {
+            self.session_ending
+        }
+        fn replace(&mut self, from: &Path, to: &Path, _aside: &Path) -> io::Result<()> {
+            if !self.replaces {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            self.calls
+                .push(format!("replace {} {}", from.display(), to.display()));
+            Ok(())
         }
         fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
             self.calls
@@ -798,6 +870,72 @@ mod tests {
         assert!(renames(&ops).is_empty());
         assert_eq!(ops.starts(), 1);
         assert!(update::read_failed(&a.failed_file).is_empty());
+    }
+
+    #[test]
+    fn a_sign_out_during_the_trial_puts_nothing_back() {
+        // Windows ends the new build during the trial, or before it is up, or hinders its start.
+        for (up, exit, exit_now, start) in [
+            (true, Some(Some(1)), None, Ok(())),
+            (true, Some(None), None, Ok(())),
+            (false, None, Some(Some(1)), Ok(())),
+            (true, None, None, Err(io::Error::other("shutting down"))),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let a = args(dir.path());
+            let mut ops = FakeOps::new(&a.failed_file);
+            ops.session_ending = true;
+            (ops.up, ops.exit, ops.exit_now) = (up, exit, exit_now);
+            ops.start_results = vec![start];
+            assert_eq!(run(&a, &TIMES, &mut ops), Outcome::SessionEnded);
+            assert!(renames(&ops).is_empty());
+            assert_eq!(ops.starts(), 1);
+            assert!(update::read_failed(&a.failed_file).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_rollback_replaces_the_exe_in_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = args(dir.path());
+        let mut ops = FakeOps::new(&a.failed_file);
+        ops.up = false;
+        ops.replaces = true;
+        let outcome = run(&a, &TIMES, &mut ops);
+        assert!(matches!(outcome, Outcome::RolledBack { .. }));
+        let replace = format!("replace {} {}", a.last_good.display(), a.exe.display());
+        assert!(ops.calls.contains(&replace), "{:?}", ops.calls);
+        assert!(renames(&ops).is_empty() && copies(&ops).is_empty());
+        assert_eq!(ops.last_start(), Some(a.exe.display().to_string().as_str()));
+        assert_eq!(update::read_failed(&a.failed_file).len(), 1);
+    }
+
+    /// Session hosts started during the trial still run from the failed exe.
+    #[cfg(windows)]
+    #[test]
+    fn an_exe_is_replaced_while_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let [exe, good, aside] = ["a.exe", "good.exe", "aside.exe"].map(|n| dir.path().join(n));
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(system.join("ping.exe"), &exe).unwrap();
+        let failed = std::fs::read(&exe).unwrap();
+        std::fs::write(&good, b"good").unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let missing = replace_exe(&dir.path().join("none.exe"), &exe, &aside);
+        let untouched = std::fs::read(&exe).unwrap() == failed && !aside.exists();
+        let done = replace_exe(&good, &exe, &aside);
+        let ran = matches!(child.try_wait(), Ok(None));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ran && missing.is_err() && untouched);
+        done.unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"good");
+        assert!(std::fs::read(&aside).unwrap() == failed);
+        assert!(!good.exists());
     }
 
     fn copies(ops: &FakeOps) -> Vec<&String> {

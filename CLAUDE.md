@@ -253,6 +253,13 @@ release build of the app takes ~1 min (ARM64 native).
   the new build, and the old one in a rollback, with the `--listen` and `--shell` the old
   background part was given; its token override goes through the watcher's environment
   (`VILICUS_TOKEN`), never a command line, log or file.
+- **The user's session ends during a trial:** that must not look like a failed build. The tray
+  window exits 0 on `WM_ENDSESSION` (older watchers take that for a Quit), the watcher asks to be
+  ended before the background part (`SetProcessShutdownParameters`), and a rollback stops at once
+  while `SM_SHUTTINGDOWN` is set. Not tried with a real sign-out or restart yet.
+- **A rollback replaces the exe in one step** (`watch::replace_exe`): Windows refuses to rename
+  over a running exe, but not once the file has a second hard link. So the logon entry always
+  finds an exe. Without hard links (FAT) it renames twice.
 - **Leftovers:** `vilicus-old-*`, `vilicus-failed-*` and `vilicus-update-*.tmp` next to the exe
   are removed by `update::clean_dir` at start-up, and `build-release.ps1` removes
   `vilicus-old-*` in `dist`, each only when nothing runs from the file any more.

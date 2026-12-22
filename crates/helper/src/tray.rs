@@ -64,15 +64,16 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu,
             CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-            DispatchMessageW, GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW, HICON, ICONINFO,
-            IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, MENU_ITEM_FLAGS,
-            MESSAGEBOX_STYLE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-            MessageBoxW, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
-            PostQuitMessage, QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW,
-            SM_MENUDROPALIGNMENT, SetForegroundWindow, SetMenuDefaultItem, SetTimer,
-            SetWindowLongPtrW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
-            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-            WM_DESTROY, WM_NULL, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+            DispatchMessageW, ENDSESSION_CLOSEAPP, GWLP_USERDATA, GetSystemMetrics,
+            GetWindowLongPtrW, HICON, ICONINFO, IDYES, MB_DEFBUTTON2, MB_ICONWARNING,
+            MB_SETFOREGROUND, MB_YESNO, MENU_ITEM_FLAGS, MESSAGEBOX_STYLE, MF_CHECKED, MF_GRAYED,
+            MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, MsgWaitForMultipleObjects,
+            PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW,
+            RegisterWindowMessageW, SM_MENUDROPALIGNMENT, SetForegroundWindow, SetMenuDefaultItem,
+            SetTimer, SetWindowLongPtrW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+            TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
+            WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL, WM_QUIT, WM_TIMER, WNDCLASSW,
+            WS_EX_TOOLWINDOW, WS_OVERLAPPED,
         },
     },
 };
@@ -313,6 +314,7 @@ impl State {
             }
             Action::Ignore => log::line("ignored a request to close the tray (only Quit stops it)"),
             Action::Destroyed => self.destroyed(hwnd),
+            Action::SessionEnds => self.session_ends(),
             Action::Default => return false,
         }
         true
@@ -520,6 +522,14 @@ impl State {
         ));
         // Flushes what is queued for the hosts (a rename just before Quit, typed input) for up to
         // 2 s; the sessions keep running in their hosts.
+        self.tray.hub.shutdown();
+        std::process::exit(0);
+    }
+
+    /// Ends this process before Windows does. Exit code 0 tells an update watcher, also an older
+    /// build's, that the new build didn't fail.
+    fn session_ends(&self) {
+        log::line("Windows ends the user's session: stopping");
         self.tray.hub.shutdown();
         std::process::exit(0);
     }
@@ -1255,6 +1265,8 @@ enum Action {
     Ignore,
     /// The window is being destroyed by something other than the tray's own teardown.
     Destroyed,
+    /// The user signs out or the computer shuts down.
+    SessionEnds,
     /// Left to `DefWindowProcW`.
     Default,
 }
@@ -1268,6 +1280,10 @@ fn action(msg: u32, wparam: WPARAM, lparam: LPARAM, taskbar_created: u32) -> Act
         // foreground one).
         WM_CLOSE => Action::Ignore,
         WM_DESTROY => Action::Destroyed,
+        // `lParam` is a bit mask. The Restart Manager only wants the exe free: the tray stays.
+        WM_ENDSESSION if wparam != 0 && lparam as u32 & ENDSESSION_CLOSEAPP == 0 => {
+            Action::SessionEnds
+        }
         // 0 means the registration failed: then nothing is a restart (0 is WM_NULL).
         m if m != 0 && m == taskbar_created => Action::TaskbarRestarted,
         _ => Action::Default,
@@ -1682,6 +1698,13 @@ mod tests {
         assert_eq!(action(WM_TIMER, TIMER + 1, 0, created), Action::Default);
         assert_eq!(action(created, 0, 0, created), Action::TaskbarRestarted);
         assert_eq!(action(WM_NULL, 0, 0, 0), Action::Default);
+        // Signing out (the high bit) or shutting down (0), critical or not, once it is certain.
+        for how in [0, 0x8000_0000, 0x4000_0000, 0xC000_0000] {
+            assert_eq!(action(WM_ENDSESSION, 1, how, created), Action::SessionEnds);
+            assert_eq!(action(WM_ENDSESSION, 0, how, created), Action::Default);
+        }
+        // An installer that wants the exe free (the Restart Manager), not the session's end.
+        assert_eq!(action(WM_ENDSESSION, 1, 1, created), Action::Default);
         assert_eq!(
             action(WM_TRAY, (40 << 16) | 25, 0x0001_007B, created),
             Action::Icon(WM_CONTEXTMENU, (25, 40))
