@@ -414,7 +414,10 @@ release build of the app takes ~1 min (ARM64 native).
     ignores the claim and keeps running it; a machine starting up runs its controllers until
     its links bring the claim.
   - **Renaming a project** whose controller is on here is refused (`Turn its controller off
-    first`): its settings, claim and session are kept by name.
+    first`), but for a change of case: its claim and session go by the name's key. Off, its row in
+    `controllers.toml` moves with it (`Controllers::rename`, run from `Projects::store_with` just
+    before `projects.toml` is written, and undone if that fails). A row already under the new
+    name takes the old one. Claims aren't touched: an off setting claims nothing.
   - **Folder trust:** `--dangerously-skip-permissions` does not skip Claude Code's folder-trust
     question; a session sits at it and shows as stuck at start (60 s).
   - **Senders' tags in messages:** an agent trusts a message by its tag, so no other text may

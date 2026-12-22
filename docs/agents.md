@@ -88,7 +88,8 @@ A project controller's `start_session` tool defaults to skipping permission prom
   standup summary; it appears under **SUMMARIES** with **Copy**.
 - A controller is restarted when it dies and gives up after 3 restarts in 10 minutes (the
   project's row says `gave up`). `Controller` and `Root controller` are reserved task names. A
-  project whose controller is on can't be renamed: turn the controller off first.
+  project whose controller is on can't be renamed: turn the controller off first. Its
+  instructions, schedules and suggestions then go with the new name.
 
 Workers started with an assignment by a controller, scheduler, or parent worker close automatically
 after the final reply. Their turns remain available through `read_session`. A worker with queued

@@ -239,6 +239,18 @@ impl Projects {
         previous_name: Option<&str>,
         missing: MissingFolder,
     ) -> Result<ProjectInfo, SetError> {
+        self.store_with(p, previous_name, missing, |_| Ok(()))
+    }
+
+    /// [`Projects::store`], with `also` run on what is about to be written, once nothing but
+    /// writing `projects.toml` can fail any more: an error refuses the save.
+    pub(crate) fn store_with(
+        &mut self,
+        p: ProjectInfo,
+        previous_name: Option<&str>,
+        missing: MissingFolder,
+        also: impl FnOnce(&ProjectInfo) -> Result<(), String>,
+    ) -> Result<ProjectInfo, SetError> {
         let name = check_name("Project", &p.name).map_err(SetError::Refused)?;
         check_color(&p.color).map_err(SetError::Refused)?;
         check_full_path(&p.folder).map_err(SetError::Refused)?;
@@ -277,6 +289,7 @@ impl Projects {
             Some(i) => list[i] = stored.clone(),
             None => list.push(stored.clone()),
         }
+        also(&stored).map_err(SetError::Refused)?;
         self.save(list).map_err(SetError::Refused)?;
         Ok(stored)
     }

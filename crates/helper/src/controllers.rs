@@ -70,6 +70,8 @@ const INSTRUCTIONS_MAX: usize = 20_000;
 const MAX_CLAIMS: usize = 1000;
 /// The highest rev taken from another member: what the file can hold.
 const MAX_REV: u64 = i64::MAX as u64;
+/// Why a project whose controller is on here isn't renamed.
+const RENAME_REFUSED: &str = "Turn its controller off first";
 /// A project controller's summary time when the file doesn't say.
 const SUMMARY_TIME: &str = "09:00";
 
@@ -892,6 +894,40 @@ impl Controllers {
         Ok(())
     }
 
+    /// Whether project `previous` (a key) may be called `name` from now on, as far as its
+    /// controller goes (see [`Controllers::rename`]).
+    pub fn check_rename(&self, previous: &str, name: &str) -> Result<(), String> {
+        lock(&self.state).renamed(previous, name).map(drop)
+    }
+
+    /// Project `previous` (a key) is called `name` from now on: what is kept about its
+    /// controller goes with it (settings, schedules, suggestions). Refused while the controller
+    /// is on, unless only the case changes: its claim and session go by the key. Settings kept
+    /// under the new name (of a project removed here) take the old one in exchange, so none are
+    /// lost; refused if they are on. No claim changes: a setting that is off claims nothing, and
+    /// the claims under the old name are still true of it on the other machines. Saved, then
+    /// announced; an error if it can't be saved (nothing changes then). The name the settings
+    /// had, for undoing it; `None` if nothing changed.
+    pub fn rename(&self, previous: &str, name: &str, me: Uuid) -> Result<Option<String>, String> {
+        let mut state = lock(&self.state);
+        if state.writable(me)? {
+            self.bump();
+        }
+        let Some((settings, before)) = state.renamed(previous, name)? else {
+            return Ok(None);
+        };
+        state.save_as(&settings, &state.sharing)?;
+        state.settings = settings;
+        let (old, new) = (Some(previous.to_owned()), Some(key(name)));
+        if old != new {
+            let (a, b) = (state.sessions.remove(&old), state.sessions.remove(&new));
+            state.sessions.extend(a.map(|id| (new, id)));
+            state.sessions.extend(b.map(|id| (old, id)));
+        }
+        self.bump();
+        Ok(Some(before))
+    }
+
     /// Drops the claims of other machines (this machine, `me`, left its network: they are of
     /// the network before). Saved and announced if any went.
     pub fn forget_others(&self, me: Uuid) {
@@ -920,6 +956,40 @@ impl State {
     /// Where the setting of the controller `project` (a key; `None`: the root) is.
     fn find(&self, project: Option<&str>) -> Option<usize> {
         (self.settings.iter()).position(|s| s.key().as_deref() == project)
+    }
+
+    /// The settings once project `previous` (a key) is called `name`, and the name its own had;
+    /// `None` when nothing changes, or why it can't be (see [`Controllers::rename`]).
+    fn renamed(
+        &self,
+        previous: &str,
+        name: &str,
+    ) -> Result<Option<(Vec<Setting>, String)>, String> {
+        let Some(at) = self.find(Some(previous)) else {
+            return Ok(None);
+        };
+        let before = (self.settings[at].settings.project.clone()).unwrap_or_default();
+        if before == name {
+            return Ok(None);
+        }
+        let new = key(name);
+        let mut settings = self.settings.clone();
+        if new != previous {
+            let other = self.find(Some(&new));
+            if [Some(at), other]
+                .into_iter()
+                .flatten()
+                .any(|i| settings[i].settings.on)
+            {
+                return Err(RENAME_REFUSED.into());
+            }
+            if let Some(other) = other {
+                settings[other].settings.project = Some(before.clone());
+            }
+        }
+        settings[at].settings.project = Some(name.to_owned());
+        sort(&mut settings);
+        Ok(Some((settings, before)))
     }
 
     /// Whether the settings may change now, or why not. A file that couldn't be read is read
@@ -1513,6 +1583,154 @@ mod tests {
         assert!(!store.list()[0].settings.on);
         store.turn_off_away(Some("Ac\nme"), other, me, 10).unwrap();
         assert_eq!(store.claims(), [claim(Some("ac\nme"), other, false, 10)]);
+    }
+
+    /// A hub whose projects "Acme" and `others` are in `dir`, on the `controllers.toml` there.
+    fn hub_with_projects(dir: &Path, others: &[&str]) -> Arc<Hub> {
+        let hub = Hub::new(HubConfig {
+            projects_file: Some(dir.join("projects.toml")),
+            controllers_file: Some(dir.join("controllers.toml")),
+            ..HubConfig::default()
+        });
+        for name in ["Acme"].iter().chain(others) {
+            hub.set_project(project(name, dir), None).unwrap();
+        }
+        hub
+    }
+
+    fn project(name: &str, folder: &Path) -> ProjectInfo {
+        ProjectInfo {
+            description: String::new(),
+            name: name.into(),
+            color: "#7C6CF2".into(),
+            folder: folder.to_string_lossy().into_owned(),
+            direnv: false,
+        }
+    }
+
+    /// `controllers.toml` in `dir` with Acme's controller off, all that is kept about it filled
+    /// in, and `more`; what it holds.
+    fn acme_off(dir: &Path, more: &[ControllerSettings]) -> Contents {
+        let file = dir.join("controllers.toml");
+        let (store, _) = Controllers::load(Some(file.clone()));
+        let (me, controller) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut settings = acme(true, "Watch the PRs");
+        settings.schedules = Some(vec![PromptSchedule {
+            cron: Some("0 9 * * 1-5".into()),
+            id: Uuid::from_u128(3),
+            enabled: true,
+            minutes: 1440,
+            target: vilicus_protocol::ScheduleTarget::Controller,
+            prompt: "Read the feed".into(),
+            skip_permissions: Some(false),
+        }]);
+        let set = |s: &ControllerSettings, now| {
+            store.set(s.clone(), s.project.clone(), "desk", me, now, None)
+        };
+        set(&settings, 100).unwrap();
+        store.set_session(Some("acme"), Some(controller));
+        let suggestion = Suggestion {
+            pattern: "Review PRs".into(),
+            status: SuggestionStatus::Dismissed,
+            detail: "Three review requests".into(),
+        };
+        store
+            .record_automation("Acme", controller, Some(suggestion), me, 101)
+            .unwrap();
+        store.summary_prompted("Acme", "2026-11-30", true);
+        settings.on = false;
+        set(&settings, 200).unwrap();
+        for s in more {
+            set(s, 300).unwrap();
+        }
+        read(&file).unwrap()
+    }
+
+    fn renamed(row: &Setting, name: &str) -> Setting {
+        let mut row = row.clone();
+        row.settings.project = Some(name.into());
+        row
+    }
+
+    #[test]
+    fn a_renamed_projects_controller_settings_go_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = acme_off(dir.path(), &[]);
+        let hub = hub_with_projects(dir.path(), &[]);
+        let now = || read(&dir.path().join("controllers.toml")).unwrap();
+        // Also by case only, which is the same project.
+        for (name, previous) in [("Globex", "Acme"), ("GLOBEX", "Globex")] {
+            hub.set_project(project(name, dir.path()), Some(previous.into()))
+                .unwrap();
+            assert_eq!(now().settings, [renamed(&before.settings[0], name)]);
+            assert_eq!(hub.controllers()[0].settings.project, Some(name.into()));
+        }
+        // It ran nowhere under the new name: nothing to claim, and the old claim stays true.
+        assert_eq!(now().sharing, before.sharing);
+    }
+
+    #[test]
+    fn settings_kept_under_a_projects_new_name_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut left = acme(false, "Of a project removed since");
+        left.project = Some("Globex".into());
+        let before = acme_off(dir.path(), &[left]);
+        let hub = hub_with_projects(dir.path(), &[]);
+        hub.set_project(project("Globex", dir.path()), Some("Acme".into()))
+            .unwrap();
+        let after = read(&dir.path().join("controllers.toml")).unwrap();
+        assert_eq!(
+            after.settings,
+            [
+                renamed(&before.settings[1], "Acme"),
+                renamed(&before.settings[0], "Globex"),
+            ]
+        );
+        assert_eq!(after.sharing, before.sharing);
+    }
+
+    #[test]
+    fn a_project_takes_no_name_whose_controller_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut left = acme(true, "Of a project removed since");
+        left.project = Some("Globex".into());
+        let before = acme_off(dir.path(), &[left]);
+        let hub = hub_with_projects(dir.path(), &[]);
+        let refused = hub.set_project(project("Globex", dir.path()), Some("Acme".into()));
+        assert_eq!(refused, Err(RENAME_REFUSED.into()));
+        assert_eq!(hub.projects()[0].name, "Acme");
+        let after = read(&dir.path().join("controllers.toml")).unwrap();
+        assert_eq!(after.settings, before.settings);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_rename_that_cannot_be_saved_changes_neither_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let dir = tempfile::tempdir().unwrap();
+        let before = acme_off(dir.path(), &[]);
+        let hub = hub_with_projects(dir.path(), &[]);
+        for blocked in ["controllers.toml", "projects.toml"] {
+            // Keeps it readable, but denies the rename that would replace it.
+            let blocker = fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(dir.path().join(blocked))
+                .unwrap();
+            let refused = hub.set_project(project("Globex", dir.path()), Some("Acme".into()));
+            let why = refused.unwrap_err();
+            assert!(why.contains(blocked), "{why}");
+            drop(blocker);
+            let after = read(&dir.path().join("controllers.toml")).unwrap();
+            assert_eq!(after.settings, before.settings, "{blocked}");
+            assert_eq!(hub.controllers()[0].settings.project, Some("Acme".into()));
+            let projects = fs::read_to_string(dir.path().join("projects.toml")).unwrap();
+            assert!(projects.contains("\"Acme\""), "{projects}");
+            assert_eq!(hub.projects()[0].name, "Acme");
+        }
+        hub.set_project(project("Globex", dir.path()), Some("Acme".into()))
+            .unwrap();
     }
 
     #[test]
