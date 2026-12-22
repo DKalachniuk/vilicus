@@ -437,7 +437,11 @@ impl Session {
         if !matches!(*status, SessionStatus::Running) {
             return;
         }
-        if !self.pid.is_some_and(kill_tree) {
+        #[cfg(windows)]
+        let killed = self.pid.is_some_and(kill_tree);
+        #[cfg(unix)]
+        let killed = self.pid.is_some_and(kill_session);
+        if !killed {
             let _ = lock(&self.killer).kill();
         }
     }
@@ -563,10 +567,51 @@ pub(crate) fn kill_tree(pid: u32) -> bool {
     cmd.status().is_ok_and(|s| s.success())
 }
 
+/// Ends process `pid` and the rest of the process group it leads; true if that worked.
 #[cfg(unix)]
 pub(crate) fn kill_tree(pid: u32) -> bool {
-    // SAFETY: portable-pty starts the child in its own session and process group.
+    // SAFETY: a plain call. portable-pty and `Direnv::run` start the child in its own group.
     i32::try_from(pid).is_ok_and(|pid| pid > 0 && unsafe { libc::kill(-pid, libc::SIGKILL) } == 0)
+}
+
+/// Ends the session's shell `leader` and everything in its process session: also background
+/// jobs, which have process groups of their own. Only what left the session (`setsid`) stays.
+#[cfg(unix)]
+fn kill_session(leader: u32) -> bool {
+    if let Ok(pid) = i32::try_from(leader)
+        && pid > 0
+    {
+        // Stopped, it starts nothing more, and until it ends no other process or session can get
+        // its id: so it goes last.
+        // SAFETY: a plain call.
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        end_members(
+            || crate::unix::session_members(leader),
+            |(pid, started)| crate::unix::kill_member(leader, pid, started),
+        );
+    }
+    kill_tree(leader)
+}
+
+/// Calls `end` once for each process that `list` gives, and lists again until nothing new
+/// shows up: a process can start others until it ends.
+#[cfg(any(unix, test))]
+fn end_members<P: Copy + Eq + std::hash::Hash>(
+    mut list: impl FnMut() -> Vec<P>,
+    mut end: impl FnMut(P),
+) {
+    let mut ended = std::collections::HashSet::new();
+    for _ in 0..100 {
+        let before = ended.len();
+        for process in list() {
+            if ended.insert(process) {
+                end(process);
+            }
+        }
+        if ended.len() == before {
+            return;
+        }
+    }
 }
 
 pub(crate) fn home_dir() -> String {
@@ -619,6 +664,64 @@ mod output_tests {
             let _ = self.1.send(buf[0]);
             Ok(1)
         }
+    }
+
+    #[test]
+    fn every_member_of_a_session_is_ended_once_with_what_it_started_meanwhile() {
+        // 2 started 3 just before it ended. Ended processes stay listed for a while.
+        let mut ended = Vec::new();
+        let mut listed = vec![vec![1, 2], vec![2, 3], vec![3]].into_iter();
+        end_members(|| listed.next().unwrap_or_default(), |p| ended.push(p));
+        assert_eq!(ended, [1, 2, 3]);
+        // Something that starts new processes faster than they end doesn't keep it forever.
+        let mut next = 0;
+        let mut ended = 0;
+        end_members(
+            || {
+                next += 1;
+                vec![next]
+            },
+            |_| ended += 1,
+        );
+        assert!((2..=100).contains(&ended), "{ended}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_ends_background_jobs_too() {
+        use std::{
+            io::{BufRead, BufReader},
+            os::unix::process::CommandExt,
+            process::{Command, Stdio},
+        };
+        let mut shell = Command::new("bash");
+        // Job control gives the job a process group of its own.
+        shell
+            .args(["--norc", "-c", "set -m; sleep 600 & echo $!; wait"])
+            .stdout(Stdio::piped());
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            shell.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            })
+        };
+        let mut shell = shell.spawn().unwrap();
+        let mut line = String::new();
+        let mut output = BufReader::new(shell.stdout.take().unwrap());
+        output.read_line(&mut line).unwrap();
+        let job: u32 = line.trim().parse().unwrap();
+        let started = crate::unix::process(job).unwrap().started;
+        assert!(kill_session(shell.id()));
+        shell.wait().unwrap();
+        let running = || crate::claude::process_running(job, started);
+        for _ in 0..100 {
+            if !running() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the job still runs");
     }
 
     #[tokio::test]

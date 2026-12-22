@@ -2,8 +2,13 @@
 //! queries, and snapshots that carry scrollback history.
 
 use std::{
+    cell::Cell,
     num::NonZeroU16,
-    sync::atomic::{AtomicU64, Ordering},
+    panic::{self, AssertUnwindSafe},
+    sync::{
+        Once,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -58,6 +63,33 @@ pub struct Screen {
     parser: vt100::Parser<Callbacks>,
     instance: u64,
     revision: u64,
+    /// Output is fed byte by byte: a character that can lead to a panic in vt100 was seen.
+    bytewise: bool,
+}
+
+thread_local! {
+    /// This thread is inside [`contained`].
+    static CONTAINED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f`; false when it panicked. The first such panic is reported as any other, later
+/// ones silently: a program could cause one with every line.
+fn contained(f: impl FnOnce()) -> bool {
+    static QUIET: Once = Once::new();
+    CONTAINED.set(true);
+    let ok = panic::catch_unwind(AssertUnwindSafe(f)).is_ok();
+    CONTAINED.set(false);
+    if !ok {
+        QUIET.call_once(|| {
+            let report = panic::take_hook();
+            panic::set_hook(Box::new(move |info| {
+                if !CONTAINED.get() {
+                    report(info);
+                }
+            }));
+        });
+    }
+    ok
 }
 
 fn nz(v: u16) -> NonZeroU16 {
@@ -71,6 +103,7 @@ impl Screen {
         Screen {
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             revision: 0,
+            bytewise: false,
             parser: vt100::Parser::new_with_callbacks(
                 nz(rows),
                 nz(cols),
@@ -89,10 +122,41 @@ impl Screen {
 
     /// Feeds console output. Returns the bytes the program expects back (cursor-position
     /// reply), empty when there are none.
+    ///
+    /// Never panics. vt100 0.18.1 does when a character that U+FE0F widened in the last column
+    /// is overwritten, always after drawing it: the screen stays as it is then, and the output
+    /// goes on after the byte that panicked. Only feeding single bytes tells which one that is.
+    /// It costs time, so only a screen that was sent a byte U+FE0F starts with pays for it; an
+    /// unknown panic on another one loses the rest of its 64 bytes.
     pub fn process(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.revision = self.revision.wrapping_add(1);
-        self.parser.process(bytes);
+        self.bytewise |= bytes.contains(&0xef);
+        let mut fed = 0;
+        while fed < bytes.len() {
+            let step = if self.bytewise { 1 } else { 64 };
+            let ok = contained(|| {
+                for part in bytes[fed..].chunks(step) {
+                    fed += part.len();
+                    self.parser.process(part);
+                }
+            });
+            if !ok {
+                self.bytewise = true;
+                self.restart_parser();
+            }
+        }
         std::mem::take(&mut self.parser.callbacks_mut().replies)
+    }
+
+    /// A parser between two escape sequences (a panic leaves the old one in the middle of
+    /// one) with the same screen, history, title, and replies and copy not taken yet.
+    fn restart_parser(&mut self) {
+        let (rows, cols) = self.parser.screen().size();
+        let callbacks = std::mem::take(self.parser.callbacks_mut());
+        let mut parser = vt100::Parser::new_with_callbacks(rows, cols, 0, callbacks);
+        // The history limit is part of the screen.
+        std::mem::swap(parser.screen_mut(), self.parser.screen_mut());
+        self.parser = parser;
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -221,6 +285,71 @@ mod tests {
             out.push(vt.rows(0, cols).next().unwrap_or_default());
         }
         out
+    }
+
+    /// Widened in the bottom-right corner, this scrolls the screen and leaves a wide cell
+    /// without its second half on the row above; vt100 0.18.1 panics once that is overwritten.
+    const HALF_WIDE: &str = "\x1b[24;80H\u{2764}\u{fe0f}\x1b[23;80H";
+
+    #[test]
+    fn output_that_panics_vt100_keeps_the_screen_and_the_rest_of_the_chunk() {
+        let mut s = Screen::new(80, 24, 30);
+        for i in 0..60 {
+            s.process(format!("line {i}\r\n").as_bytes());
+        }
+        s.process(b"\x1b]2;build\x07\x1b[?2004h\x1b[31m");
+        // In one chunk: a query and a copy before the panic, one of each after it.
+        let chunk =
+            format!("\x1b[6n\x1b]52;c;dmlsaWN1cw==\x07{HALF_WIDE}X\x1b[2;3Hafter \u{4e2d}\x1b[6n");
+        assert_eq!(s.process(chunk.as_bytes()), b"\x1b[24;1R\x1b[2;11R");
+        assert_eq!(s.take_copy().as_deref(), Some("vilicus"));
+        assert_eq!(s.take_copy(), None);
+        assert_eq!((s.size(), s.title()), ((80, 24), "build"));
+        assert!(s.vt().bracketed_paste());
+        assert_eq!(s.vt().cell(22, 79).unwrap().contents(), "X");
+        let after = s.vt().cell(1, 2).unwrap();
+        assert_eq!(
+            (after.contents(), after.fgcolor()),
+            ("a", vt100::Color::Idx(1))
+        );
+        assert_eq!(s.vt().cell(1, 8).unwrap().contents(), "\u{4e2d}");
+        // The history is still there, and still limited.
+        assert_eq!(history_text(&s).len(), 30);
+        for i in 0..60 {
+            s.process(format!("\r\nmore {i}").as_bytes());
+        }
+        let history = history_text(&s);
+        assert_eq!((history.len(), history[29].as_str()), (30, "more 35"));
+    }
+
+    #[test]
+    fn a_panic_ends_at_the_same_byte_however_the_output_is_split() {
+        let text = format!("{HALF_WIDE}X\x1b[1;1Hone\x1b[?25l{HALF_WIDE}\u{4e2d}\x1b[3;1Htwo");
+        let mut whole = Screen::new(80, 24, 30);
+        whole.process(text.as_bytes());
+        assert!(whole.vt().hide_cursor());
+        for step in [1, 2, 3, 7] {
+            let mut split = Screen::new(80, 24, 30);
+            for part in text.as_bytes().chunks(step) {
+                split.process(part);
+            }
+            assert_eq!(split.snapshot(), whole.snapshot(), "in parts of {step}");
+        }
+    }
+
+    #[test]
+    fn a_screen_with_half_a_wide_character_resizes_and_snapshots() {
+        for (cols, rows) in [(1, 1), (79, 24), (80, 10), (81, 30), (200, 50)] {
+            let mut s = Screen::new(80, 24, 30);
+            s.process(HALF_WIDE.as_bytes());
+            let mut viewer = Screen::from_snapshot(80, 24, 30, &s.snapshot());
+            for screen in [&mut s, &mut viewer] {
+                screen.resize(cols, rows);
+                screen.snapshot();
+                screen.process(b"\x1b[H\x1b[2Jok");
+                assert_eq!(screen.size(), (cols, rows));
+            }
+        }
     }
 
     #[test]

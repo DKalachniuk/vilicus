@@ -10,7 +10,7 @@
 //! ([`claude_command`]).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -598,7 +598,7 @@ impl Record {
             HookEvent::SessionStart {
                 claude_session,
                 transcript,
-                ..
+                source,
             } => {
                 if self.provider == AgentProvider::Codex
                     && !self.claude_session.is_empty()
@@ -614,10 +614,19 @@ impl Record {
                 }
                 changed |= self.stuck;
                 self.stuck = false;
-                changed |= self.set_state(ClaudeState::Idle, &mut fx);
+                // Claude Code compacts by itself in the middle of a turn, which then goes on.
+                // A turn that is only `/compact` ends here.
+                let mid_turn = source == "compact"
+                    && matches!(self.state, ClaudeState::Working | ClaudeState::Waiting)
+                    && (self.turns.last()).is_none_or(|t| !t.prompt.starts_with("/compact"));
+                if !mid_turn {
+                    changed |= self.set_state(ClaudeState::Idle, &mut fx);
+                }
             }
             HookEvent::UserPromptSubmit { prompt } => {
-                let held_draft = std::mem::take(&mut self.unconfirmed_draft);
+                let leaves_composer = self.leaves_composer(prompt, now);
+                let held_draft = self.unconfirmed_draft;
+                self.unconfirmed_draft &= leaves_composer;
                 let welcome = self
                     .launch_welcome
                     .take()
@@ -640,7 +649,10 @@ impl Record {
                         fx.push(Effect::Failed(d.message, FailReason::UnexpectedSubmit));
                     }
                 }
-                let from = match welcome.or_else(|| self.delivering.take().map(|d| d.message)) {
+                let from = match welcome.or_else(|| {
+                    let submitted = self.delivering.take_if(|_| !leaves_composer);
+                    submitted.map(|d| d.message)
+                }) {
                     Some(message)
                         if self.provider == AgentProvider::Claude
                             && !claude_prompt_matches(&message, prompt) =>
@@ -653,7 +665,10 @@ impl Record {
                         fx.push(Effect::Delivered(message));
                         from
                     }
-                    None if truncated || held_draft && self.provider == AgentProvider::Claude => {
+                    None if truncated
+                        || self.provider == AgentProvider::Claude
+                            && (held_draft || self.delivering.is_some()) =>
+                    {
                         MessageFrom::Unknown
                     }
                     None => MessageFrom::You { about: None },
@@ -727,9 +742,10 @@ impl Record {
                 }
                 _ => {}
             },
-            // `/clear`: the SessionStart that follows revives the record, so the queue and the
-            // message in flight are kept for it (should Claude really end, `end` fails them).
-            HookEvent::SessionEnd { reason } if reason == "clear" => {
+            // `/clear`, and `/resume` switching to another conversation: the SessionStart that
+            // follows revives the record, so the queue and the message in flight are kept for
+            // it (should Claude really end, `end` fails them).
+            HookEvent::SessionEnd { reason } if matches!(reason.as_str(), "clear" | "resume") => {
                 changed = self.set_state(ClaudeState::Ended, &mut fx);
                 self.stuck = false;
                 if changed {
@@ -776,6 +792,21 @@ impl Record {
         let fx = self.end_effects();
         let changed = !fx.is_empty();
         self.finish(changed, now, fx)
+    }
+
+    /// Whether Claude Code submitted `prompt` itself, so that a message typed into its composer
+    /// is still there: a background task's report, or (whatever the prompt) while the message
+    /// waits for its Enter and no window typed since.
+    fn leaves_composer(&self, prompt: &str, now: u64) -> bool {
+        if self.provider != AgentProvider::Claude {
+            return false;
+        }
+        let staged = match &self.delivering {
+            Some(d) if claude_prompt_matches(&d.message, prompt) => return false,
+            Some(d) => !d.enter_sent && !typed_since(self.window_input, d.typed_at, now),
+            None => false,
+        };
+        staged || prompt.trim_start().starts_with("<task-notification>")
     }
 
     fn delivery_info(&self) -> Option<DeliveryInfo> {
@@ -838,7 +869,8 @@ impl Record {
     ///   `/clear` has it `Ended`). While `paused`, the Enter of a message other than the
     ///   user's is held, and its clock stands still: it waits out the pause whole, its paste in
     ///   the input box, and nothing else is pasted behind it (a failure would leave the paste
-    ///   there for the next message to join).
+    ///   there for the next message to join). The same while Claude is in a turn it started
+    ///   itself after the paste.
     /// - Otherwise the next message is typed if it may go (see `may_type`). The user's replies
     ///   go first, including during a pause. It is taken, with the Vilicus messages right after a
     ///   Vilicus head joined to it (see `take`), and in flight from now.
@@ -857,9 +889,13 @@ impl Record {
         }
         if let Some(delivering) = &mut self.delivering {
             // Pasted just before a pause: nothing but the user's own is submitted while paused.
-            let held = paused
-                && !delivering.enter_sent
-                && !matches!(delivering.message.from, MessageFrom::You { .. });
+            // Just before Claude Code started a turn itself: an Enter would go into that turn, or
+            // answer its question.
+            let own_turn = self.provider == AgentProvider::Claude
+                && matches!(self.state, ClaudeState::Working | ClaudeState::Waiting);
+            let held = !delivering.enter_sent
+                && (own_turn
+                    || paused && !matches!(delivering.message.from, MessageFrom::You { .. }));
             match (held, delivering.held_since) {
                 (true, None) => delivering.held_since = Some(now),
                 (false, Some(since)) => {
@@ -870,11 +906,8 @@ impl Record {
             }
             // Overdue (also after a long restart: no late Enter then); never while held.
             let overdue = !held && now >= delivering.confirm_due(cfg);
-            // `window_input` is an `Instant`: its time on `now`'s clock.
-            let typed_over = !delivering.enter_sent
-                && (self.window_input).is_some_and(|at| {
-                    now.saturating_sub(millis(at.elapsed())) >= delivering.typed_at
-                });
+            let typed_over =
+                !delivering.enter_sent && typed_since(self.window_input, delivering.typed_at, now);
             if overdue || typed_over {
                 let why = if typed_over {
                     FailReason::YouTyped
@@ -1271,6 +1304,11 @@ fn clean_prompt(message: &Queued) -> String {
 /// The trailing whitespace Claude Code was observed to drop from a submitted prompt.
 const SUBMIT_TRIMMED: [char; 3] = [' ', '\t', '\n'];
 
+/// Whether a window typed since `since`; `input` is an `Instant`: its time on `now`'s clock.
+fn typed_since(input: Option<Instant>, since: u64, now: u64) -> bool {
+    input.is_some_and(|at| now.saturating_sub(millis(at.elapsed())) >= since)
+}
+
 /// Whether Claude submitted exactly `message`: as typed, as typed without the spaces, tabs and
 /// line breaks at its very end (Claude Code 2.1.345 was seen trimming those off the end of the
 /// whole prompt, nothing else; other whitespace is not assumed), or as Claude Code shows a large
@@ -1572,6 +1610,8 @@ pub(crate) struct Claude {
     pub cfg: ClaudeConfig,
     state: Mutex<State>,
     worker: Mutex<Option<Worker>>,
+    /// See `take_replayed`.
+    replayed: Mutex<Vec<(Uuid, Vec<Effect>)>>,
 }
 
 struct State {
@@ -1633,15 +1673,36 @@ impl Claude {
             awaited,
             stopped: false,
         };
+        let mut replayed = Vec::new();
         for frame in spooled {
             // Their processes are watched with every other record's (`processes`).
-            state.apply(&cfg, &frame, now, true);
+            if let Some(applied) = state.apply(&cfg, &frame, now, true) {
+                replayed.push((frame.session, applied.effects));
+            }
         }
         Claude {
             cfg,
             state: Mutex::new(state),
             worker: Mutex::new(None),
+            replayed: Mutex::new(replayed),
         }
+    }
+
+    /// The effects of the spooled events `load` applied, by session, in order; once. A wait
+    /// that a later event ended or replaced is left out: nobody needs to hear of it any more.
+    pub fn take_replayed(&self) -> Vec<(Uuid, Vec<Effect>)> {
+        let mut replayed = std::mem::take(&mut *lock(&self.replayed));
+        let mut settled = HashSet::new();
+        for (id, effects) in replayed.iter_mut().rev() {
+            if settled.contains(id) {
+                effects.retain(|e| !matches!(e, Effect::Waiting(_)));
+            } else if (effects.iter())
+                .any(|e| matches!(e, Effect::Waiting(_) | Effect::LeftWaiting | Effect::Ended))
+            {
+                settled.insert(*id);
+            }
+        }
+        replayed
     }
 
     /// Serves the hook pipe (each frame to `on_frame`, see [`hook::OnFrame`]) and calls
@@ -3175,6 +3236,45 @@ mod tests {
     }
 
     #[test]
+    fn compaction_ends_no_turn() {
+        let compact = HookEvent::SessionStart {
+            claude_session: "s2".into(),
+            transcript: "C:/t2.jsonl".into(),
+            source: "compact".into(),
+        };
+        // Midway: still working, so nothing is typed into the turn.
+        let cfg = typing();
+        let mut r = idle();
+        r.apply(frame(2), &prompt("build it"), NOW + 1);
+        r.queue.push(queued(1, "Acme"));
+        r.apply(frame(3), &compact, NOW + 2);
+        assert_eq!(r.state, ClaudeState::Working);
+        assert_eq!(r.claude_session, "s2");
+        assert_eq!(r.transcript, "C:/t2.jsonl");
+        assert_eq!(r.step(LATER, &cfg, false, true).0, None);
+        r.apply(frame(4), &stop("built"), LATER);
+        assert_eq!(r.turns.last().unwrap().reply.as_deref(), Some("built"));
+        assert!(r.step(LATER + 1_000, &cfg, false, true).0.is_some());
+
+        // `/compact` typed while idle, whether or not it was reported as a prompt.
+        for command in [None, Some("/compact"), Some("/compact keep the plan")] {
+            let mut r = idle();
+            if let Some(command) = command {
+                r.apply(frame(2), &prompt(command), NOW + 1);
+            }
+            r.apply(frame(3), &compact, NOW + 2);
+            assert_eq!(r.state, ClaudeState::Idle, "{command:?}");
+        }
+        // It proves that Claude started.
+        let mut r = record();
+        assert!(
+            r.apply(frame(1), &compact, NOW)
+                .contains(&Effect::LeftStart)
+        );
+        assert_eq!(r.state, ClaudeState::Idle);
+    }
+
+    #[test]
     fn clear_ends_then_starts_again() {
         let mut r = record();
         r.apply(frame(1), &start(), NOW);
@@ -3247,6 +3347,34 @@ mod tests {
         );
         assert!(r.queue.is_empty() && r.delivering.is_none());
         assert!(r.end(NOW + 5).is_empty());
+    }
+
+    #[test]
+    fn switching_the_conversation_with_resume_keeps_what_waits() {
+        let cfg = typing();
+        let mut r = idle();
+        r.queue = vec![queued(1, "Acme"), queued(2, "Acme")];
+        r.step(LATER, &cfg, false, true);
+        let resume = HookEvent::SessionEnd {
+            reason: "resume".into(),
+        };
+        let fx = r.apply(frame(2), &resume, LATER + 1);
+        assert_eq!(fx, [Effect::Changed, Effect::Ended]);
+        assert_eq!((r.queue.len(), r.delivering.is_some()), (1, true));
+        let started = HookEvent::SessionStart {
+            claude_session: "earlier".into(),
+            transcript: "C:/earlier.jsonl".into(),
+            source: "resume".into(),
+        };
+        r.apply(frame(3), &started, LATER + 2);
+        assert_eq!(
+            (r.state, r.claude_session.as_str()),
+            (ClaudeState::Idle, "earlier")
+        );
+        assert_eq!(
+            r.step(LATER + 1_000, &cfg, false, true).0,
+            Some(Write::Enter)
+        );
     }
 
     #[test]
@@ -4097,6 +4225,95 @@ mod tests {
             NOW + 2,
         );
         r
+    }
+
+    #[test]
+    fn a_turn_claude_starts_itself_leaves_the_pasted_draft_for_later() {
+        let cfg = typing();
+        let own_turns = [
+            task_notification("b1"),
+            // Such as a scheduled task of the session.
+            prompt("check the build again"),
+        ];
+        for own_turn in own_turns {
+            let mut r = idle();
+            r.queue = vec![queued(1, "Acme"), queued(2, "Acme")];
+            assert!(matches!(
+                r.step(LATER, &cfg, false, true).0,
+                Some(Write::Paste(_))
+            ));
+            // Before the Enter: no Enter goes into the running turn, however long it takes.
+            assert_eq!(r.apply(frame(2), &own_turn, LATER + 1), [Effect::Changed]);
+            assert_eq!(r.turns.last().unwrap().from, MessageFrom::Unknown);
+            for at in [LATER + 1_000, LATER + 600_000] {
+                assert_eq!(r.step(at, &cfg, false, true), (None, vec![]));
+            }
+            // Nor does it answer a question of that turn.
+            r.apply(frame(3), &note("permission_prompt", "m"), LATER + 600_001);
+            assert_eq!(r.step(LATER + 600_002, &cfg, false, true), (None, vec![]));
+            // Idle again, the draft is submitted alone, with the whole time to confirm it.
+            let idle_at = LATER + 700_000;
+            r.apply(frame(4), &stop("done"), idle_at);
+            assert_eq!(r.step(idle_at + 1, &cfg, false, true).0, Some(Write::Enter));
+            assert_eq!(r.step(idle_at + 14_000, &cfg, false, true), (None, vec![]));
+            let submitted = prompt(&clean_prompt(&queued(1, "Acme")));
+            assert_eq!(
+                r.apply(frame(5), &submitted, idle_at + 14_001),
+                [Effect::Changed, Effect::Delivered(queued(1, "Acme"))]
+            );
+            assert_eq!(r.queue, [queued(2, "Acme")]);
+        }
+    }
+
+    #[test]
+    fn a_task_notification_settles_neither_a_submit_nor_a_draft() {
+        let cfg = typing();
+        // Between the Enter and its own submit.
+        let mut r = idle();
+        let at = entered(&mut r, queued(1, "Acme"), LATER);
+        assert_eq!(
+            r.apply(frame(2), &task_notification("b1"), at),
+            [Effect::Changed]
+        );
+        let submitted = prompt(&clean_prompt(&queued(1, "Acme")));
+        assert_eq!(
+            r.apply(frame(3), &submitted, at + 1),
+            [Effect::Changed, Effect::Delivered(queued(1, "Acme"))]
+        );
+        // A draft left to the user stays theirs: nothing is typed behind it.
+        let mut r = idle();
+        let at = entered(&mut r, queued(1, "Acme"), LATER) + 60_000;
+        let (_, fx) = r.step(at, &cfg, false, true);
+        assert!(fx.contains(&Effect::Failed(
+            queued(1, "Acme"),
+            FailReason::UnconfirmedDraft
+        )));
+        r.queue.push(queued(2, "Acme"));
+        r.apply(frame(2), &task_notification("b1"), at + 1);
+        r.apply(frame(3), &stop("done"), at + 2);
+        assert_eq!(r.step(at + 60_000, &cfg, false, true), (None, vec![]));
+        // Their submit releases it.
+        r.apply(frame(4), &prompt("edited"), at + 70_000);
+        r.apply(frame(5), &stop("done"), at + 70_001);
+        assert!(r.step(at + 80_000, &cfg, false, true).0.is_some());
+    }
+
+    #[test]
+    fn a_draft_the_user_submits_before_the_enter_fails_without_a_hold() {
+        let cfg = typing();
+        let mut r = idle();
+        r.queue = vec![queued(1, "Acme")];
+        r.step(LATER, &cfg, false, true);
+        r.window_input = Some(Instant::now());
+        let mixed = format!("{} and more", clean_prompt(&queued(1, "Acme")));
+        assert_eq!(
+            r.apply(frame(2), &prompt(&mixed), LATER + 1),
+            [
+                Effect::Changed,
+                Effect::Failed(queued(1, "Acme"), FailReason::SubmitMismatch)
+            ]
+        );
+        assert!(!r.unconfirmed_draft && r.delivering.is_none());
     }
 
     #[test]
