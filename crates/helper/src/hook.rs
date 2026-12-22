@@ -625,8 +625,20 @@ fn ancestor_process(shell: Option<u32>) -> Option<(u32, u64)> {
 
 #[cfg(unix)]
 fn is_codex(pid: u32) -> bool {
-    std::fs::read_link(format!("/proc/{pid}/exe"))
-        .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "codex"))
+    runs(pid, "codex")
+}
+
+#[cfg(unix)]
+fn runs(pid: u32, name: &str) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| is_program(&exe, name))
+}
+
+/// Whether `exe`, a `/proc/<pid>/exe` link, is program `name`, also when its file was replaced
+/// since the process started.
+#[cfg(any(unix, test))]
+fn is_program(exe: &Path, name: &str) -> bool {
+    let file = exe.file_name().and_then(|file| file.to_str());
+    file.is_some_and(|file| file.strip_suffix(" (deleted)").unwrap_or(file) == name)
 }
 
 #[cfg(unix)]
@@ -672,6 +684,16 @@ mod tests {
         channel::write_frame(&mut a, &sent).await.unwrap();
         let got: Option<HookFrame> = channel::read_frame(&mut b).await.unwrap();
         assert_eq!(got, Some(sent));
+    }
+
+    #[test]
+    fn a_replaced_program_keeps_its_name() {
+        let is = |exe: &str| is_program(Path::new(exe), "codex");
+        assert!(is("/opt/codex/bin/codex"));
+        // What Linux shows once an upgrade replaced the file of a running process.
+        assert!(is("/opt/codex/bin/codex (deleted)"));
+        assert!(!is("/opt/codex/bin/codex-helper"));
+        assert!(!is("/opt/codex (deleted)/bin/node"));
     }
 
     #[test]
