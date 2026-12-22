@@ -11,6 +11,7 @@ use vilicus_client::{
     MachineConfig,
     machines::{self, is_loopback},
 };
+use vilicus_helper::config::write_atomic;
 
 /// `%APPDATA%\vilicus`.
 pub fn config_dir() -> PathBuf {
@@ -195,7 +196,7 @@ fn fill_local_tokens(
     for span in spans {
         updated.replace_range(span, &quoted);
     }
-    let _ = fs::write(machines, updated);
+    let _ = write_atomic(machines, &updated);
     entries
         .into_iter()
         .map(|e| {
@@ -311,6 +312,25 @@ mod tests {
                 .unwrap()
                 .contains("token = \"abc\" #")
         );
+    }
+
+    #[test]
+    fn filling_a_token_replaces_the_file_in_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, h) = (
+            dir.path().join("machines.toml"),
+            dir.path().join("helper.toml"),
+        );
+        fs::write(&h, "token = \"abc\"\n").unwrap();
+        let text = machine("This PC", "127.0.0.1:7777", "");
+        fs::write(&m, &text).unwrap();
+        // Another name of the file as it is: writing into it would show here, half done too.
+        let old = dir.path().join("old");
+        fs::hard_link(&m, &old).unwrap();
+        load_or_create(&m, &h).unwrap();
+        assert!(fs::read_to_string(&m).unwrap().contains("\"abc\""));
+        assert_eq!(fs::read_to_string(&old).unwrap(), text);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3, "no leftovers");
     }
 
     #[test]
