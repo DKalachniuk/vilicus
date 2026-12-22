@@ -224,6 +224,19 @@ impl Roaming {
             .collect()
     }
 
+    /// Only the local helper can confirm membership. While it reconnects, the
+    /// browser should not interpret an empty list as a withdrawal of all peers.
+    pub fn offline_endpoints(&self) -> Option<Vec<String>> {
+        self.own.as_ref()?;
+        Some(
+            self.peers
+                .iter()
+                .filter(|(id, peer)| !self.online.contains(id) && peer.pairing_verifier.is_some())
+                .map(|(_, peer)| format!("https://{}", peer.listen))
+                .collect(),
+        )
+    }
+
     pub fn accepts_card(&self, code: &str) -> bool {
         if code.len() != 32 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
             return false;
@@ -374,21 +387,25 @@ mod tests {
         assert!(gw.accepts_card(peer_card));
         assert!(!gw.accepts_card(info.pairing_verifier.as_ref().unwrap()));
         assert_eq!(gw.endpoints(), [origin]);
+        assert_eq!(gw.offline_endpoints(), Some(vec![]));
         assert!(gw.paired(origin, "public"));
         let status = vilicus_protocol::WebUiStatus::Disabled;
         assert!(vilicus_helper::web_gateway::current(dir.path(), &status).is_some());
         drop(gw);
         assert!(vilicus_helper::web_gateway::current(dir.path(), &status).is_none());
         let mut restarted = load();
+        assert_eq!(restarted.offline_endpoints(), None);
         assert!(!restarted.allows(origin));
         restarted.sync(Some(&net), vec![]).unwrap();
         assert!(restarted.paired(origin, "public"));
         assert!(restarted.accepts_card(peer_card));
+        assert_eq!(restarted.offline_endpoints(), Some(vec![origin.into()]));
         assert!(restarted.endpoints().is_empty());
         restarted
             .sync(Some(&net), vec![(remote, Some(info.clone()))])
             .unwrap();
         restarted.sync(Some(&net), vec![(remote, None)]).unwrap();
+        assert_eq!(restarted.offline_endpoints(), Some(vec![]));
         assert!(!restarted.accepts_card(peer_card));
         assert!(restarted.endpoints().is_empty());
         assert!(restarted.paired(origin, "public"));
@@ -398,5 +415,6 @@ mod tests {
             .unwrap();
         assert!(!restarted.allows(origin));
         assert!(!restarted.accepts_card(peer_card));
+        assert_eq!(restarted.offline_endpoints(), Some(vec![]));
     }
 }

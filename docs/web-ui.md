@@ -60,7 +60,11 @@ issuer’s Web UI or rotating its card withdraws the old code when the other gat
 Bookmark that gateway or add it to the home screen. **Web gateways** in
 the session list shows the discovered addresses and the phone's ID. Wait for **Ready for failover**
 beside a second gateway. Connected members appear automatically when their Web UI is running.
-The readiness check confirms the backup accepted the phone's key over HTTPS. If the current gateway goes
+The readiness check confirms the backup accepted the phone's key over HTTPS.
+The browser remembers a verified backup for up to 24 hours after its last successful
+check, including across reloads while that computer is asleep. Updated gateways
+tell the browser when a member leaves or disables Web UI so it can forget that backup sooner.
+If the current gateway goes
 offline, the phone can open that same bookmark from its cached UI, reconnect through another
 member, and reattach to the session. The machine hosting the session must still be running.
 Unsent drafts are saved on this browser. Check the terminal after an interrupted send before

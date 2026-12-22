@@ -678,7 +678,16 @@ async fn fleet_view(State(g): State<Shared>) -> Response {
     if !machines.iter().any(|m| m["status"] == "online") {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    Json(serde_json::json!({"machines": machines, "gateways": g.roaming.lock().unwrap().endpoints()})).into_response()
+    let (gateways, offline) = {
+        let roaming = g.roaming.lock().unwrap();
+        (roaming.endpoints(), roaming.offline_endpoints())
+    };
+    Json(serde_json::json!({
+        "machines": machines,
+        "gateways": gateways,
+        "offlineGateways": offline,
+    }))
+    .into_response()
 }
 
 fn same_origin(headers: &HeaderMap, g: &Gateway) -> bool {

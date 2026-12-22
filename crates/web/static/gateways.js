@@ -4,6 +4,12 @@
 const gatewayClient = (() => {
   const home = location.origin;
   const storage = "vilicus.gateways.v1";
+  const maxAge = 24 * 60 * 60 * 1000;
+  const verified = new Map();
+  function recent(origin) {
+    const age = Date.now() - verified.get(origin);
+    return age >= 0 && age < maxAge;
+  }
   let candidates = [home],
     active = home,
     identity;
@@ -23,10 +29,31 @@ const gatewayClient = (() => {
   try {
     const saved = JSON.parse(localStorage.getItem(storage));
     if (saved) {
-      candidates = origins([home, ...saved.origins]);
+      for (const [origin, time] of Object.entries(saved.verified || {})) {
+        if (Number.isFinite(time)) verified.set(origin, time);
+      }
+      // Older versions saved only origins. Use those for the initial
+      // connection, but never treat discovery as proof of readiness.
+      const savedOrigins = saved.verified
+        ? saved.origins.filter(recent)
+        : saved.origins;
+      candidates = origins([home, ...savedOrigins]);
       if (candidates.includes(saved.active)) active = saved.active;
     }
   } catch {}
+
+  function save() {
+    try {
+      localStorage.setItem(
+        storage,
+        JSON.stringify({
+          origins: candidates.filter(recent),
+          active,
+          verified: Object.fromEntries(verified),
+        }),
+      );
+    } catch {}
+  }
 
   function bytes64(buffer) {
     return btoa(String.fromCharCode(...new Uint8Array(buffer)))
@@ -159,10 +186,19 @@ const gatewayClient = (() => {
       checks.set(origin, check);
       request(origin, "/api/ready")
         .then(() => {
+          if (checks.get(origin) !== check) return;
           check.status = "Ready for failover";
           check.next = Date.now() + 60000;
+          verified.set(origin, Date.now());
+          save();
         })
         .catch((e) => {
+          if (checks.get(origin) !== check) return;
+          if (e.status === 401 || e.status === 403) {
+            verified.delete(origin);
+            candidates = candidates.filter((s) => s === home || s !== origin);
+            save();
+          }
           check.status =
             e.status === 401
               ? "Pairing is syncing"
@@ -216,7 +252,9 @@ const gatewayClient = (() => {
     try {
       found = await fetchFleet(active);
     } catch (first) {
-      const others = candidates.filter((s) => s !== active);
+      const others = candidates.filter(
+        (s) => s !== active && (s === home || !verified.has(s) || recent(s)),
+      );
       try {
         found = await Promise.any(others.map(fetchFleet));
       } catch (more) {
@@ -228,15 +266,23 @@ const gatewayClient = (() => {
     }
     const changed = active !== found.origin;
     active = found.origin;
-    candidates = origins([home, active, ...found.data.gateways]);
+    verified.set(active, Date.now());
+    // Missing from the online list can mean asleep. A new gateway also
+    // tells us which offline addresses still belong to enabled members.
+    const offline = found.data.offlineGateways;
+    const backups = candidates.filter(
+      (s) => recent(s) && (offline == null || offline.includes(s)),
+    );
+    candidates = origins([home, active, ...found.data.gateways, ...backups]);
+    for (const origin of verified.keys()) {
+      if (!candidates.includes(origin) || !recent(origin)) verified.delete(origin);
+    }
+    for (const origin of checks.keys()) {
+      if (!candidates.includes(origin) || origin === active) checks.delete(origin);
+    }
     checkStandbys();
     await showGateways();
-    try {
-      localStorage.setItem(
-        storage,
-        JSON.stringify({ origins: candidates, active }),
-      );
-    } catch {}
+    save();
     return { machines: found.data.machines, changed };
   }
   async function connect(id) {
