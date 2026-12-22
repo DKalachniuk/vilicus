@@ -273,6 +273,10 @@ release build of the app takes ~1 min (ARM64 native).
   LogonChoice /t REG_DWORD /d 1 /f`) or accept it and clean up afterwards.
 - **egui text-field focus leak:** Enter/Esc typed in a sidebar text field must not reach the
   session: the pane takes keys only when it had focus in the previous frame (`terminal.rs`).
+- **Menus, popups and dialogs:** while one is open, or was when the frame began (the key or click
+  that closes it), the pane sends nothing (`terminal::before_frame`, `covered`). egui's popups read
+  Esc without consuming it, and the pane takes the free focus back at once, so focus alone
+  doesn't show it.
 - **Links and selection:** vt100 0.18 ignores OSC 8 hyperlinks, so only links visible as text
   (`http://`/`https://`) are found. vt100 raises the scroll offset when output arrives while
   scrolled back; the selection clears only on the pane's own scroll changes, not on that.

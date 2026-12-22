@@ -57,6 +57,27 @@ pub fn input_sent(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp::<Option<Selection>>(selection_id(), None));
 }
 
+/// Call before each frame, with the state the frame before left (eframe's `raw_input_hook`):
+/// the key or click that closes a menu or dialog does so before the pane is drawn.
+pub fn before_frame(ctx: &egui::Context) {
+    let open = overlay_open(ctx);
+    ctx.data_mut(|d| d.insert_temp(overlay_id(), open));
+}
+
+/// Whether a dialog, menu or popup is open, or was when this frame began: what is typed,
+/// pasted or clicked is its, never the session's.
+pub fn covered(ctx: &egui::Context) -> bool {
+    overlay_open(ctx) || ctx.data(|d| d.get_temp(overlay_id())).unwrap_or(false)
+}
+
+fn overlay_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some())
+}
+
+fn overlay_id() -> Id {
+    pane_id().with("overlay")
+}
+
 /// Where the pane keeps its [`Selection`].
 fn selection_id() -> Id {
     pane_id().with("selection")
@@ -370,6 +391,10 @@ pub fn show(
             }
         }
     });
+    if covered(ui.ctx()) {
+        out.input.clear();
+        mouse.held = None;
+    }
     if !reporting {
         mouse = MouseState::default();
     }
@@ -1326,6 +1351,108 @@ mod tests {
             ..Default::default()
         };
         run_pane(ctx, Id::unique("test"), screen, raw).0
+    }
+
+    /// One frame of a window with a button that opens a menu, and a dialog while `dialog`, beside
+    /// the pane; what the pane collected.
+    fn overlay_frame(
+        ctx: &egui::Context,
+        screen: &mut Screen,
+        dialog: &mut bool,
+        events: Vec<Event>,
+    ) -> Vec<u8> {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+            events,
+            ..Default::default()
+        };
+        let mut input = Vec::new();
+        before_frame(ctx);
+        ctx.run_ui(raw, |ui| {
+            egui::Panel::left("side").show(ui, |ui| {
+                let more = ui.place(
+                    Rect::from_min_size(pos2(5.0, 5.0), vec2(40.0, 20.0)),
+                    egui::Button::new("⋯"),
+                );
+                egui::Popup::menu(&more).show(|ui| ui.button("Edit"));
+                if *dialog {
+                    let modal = egui::Modal::new(Id::unique("dialog"))
+                        .show(ui.ctx(), |ui| ui.button("Reset"));
+                    *dialog = !modal.should_close();
+                }
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                let key = Id::unique("test");
+                input.extend(show(ui, key, Some(&mut *screen), false, Ok("Open")).input);
+            });
+        })
+        .drop_without_applying_deltas();
+        input
+    }
+
+    #[test]
+    fn nothing_reaches_the_session_while_a_menu_or_dialog_is_open() {
+        let press = |k| key(k, Modifiers::NONE, true);
+        for menu in [true, false] {
+            let ctx = egui::Context::default();
+            let mut screen = Screen::new(80, 24, 0);
+            // The program has the mouse too.
+            screen.process(b"\x1b[?1003h\x1b[?1006h");
+            let mut dialog = false;
+            let mut run =
+                |dialog: &mut bool, events| overlay_frame(&ctx, &mut screen, dialog, events);
+            run(&mut dialog, vec![]);
+            run(&mut dialog, vec![]);
+            assert_eq!(run(&mut dialog, vec![Event::Text("x".into())]), b"x");
+            if menu {
+                for down in [true, false] {
+                    let click = button(pos2(20.0, 15.0), down, Modifiers::NONE);
+                    run(&mut dialog, vec![click]);
+                }
+                assert!(egui::Popup::is_any_open(&ctx));
+            } else {
+                dialog = true;
+            }
+            run(&mut dialog, vec![]);
+            for events in [
+                vec![Event::Text("a".into())],
+                vec![Event::Paste("pasted".into())],
+                vec![press(egui::Key::Enter)],
+                vec![Event::PointerMoved(pos2(500.0, 300.0))],
+                // The key that closes it is not the session's either.
+                vec![press(egui::Key::Escape)],
+            ] {
+                let what = format!("menu {menu}, {events:?}");
+                let got = run(&mut dialog, events);
+                assert!(got.is_empty(), "{what}: {}", sgr(&got));
+            }
+            run(&mut dialog, vec![]);
+            assert!(!dialog && !egui::Popup::is_any_open(&ctx));
+            // Typing goes on without a click.
+            let got = run(&mut dialog, vec![press(egui::Key::Escape)]);
+            assert_eq!(got, b"\x1b", "menu {menu}");
+        }
+    }
+
+    #[test]
+    fn a_click_that_closes_a_menu_is_not_the_programs() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        screen.process(b"\x1b[?1000h\x1b[?1006h");
+        let mut run = |events| overlay_frame(&ctx, &mut screen, &mut false, events);
+        run(vec![]);
+        for down in [true, false] {
+            run(vec![button(pos2(20.0, 15.0), down, Modifiers::NONE)]);
+        }
+        let p = pos2(500.0, 300.0);
+        let click = |down| vec![Event::PointerMoved(p), button(p, down, Modifiers::NONE)];
+        for down in [true, false] {
+            let got = run(click(down));
+            assert!(got.is_empty(), "{}", sgr(&got));
+        }
+        assert!(!egui::Popup::is_any_open(&ctx));
+        run(vec![]);
+        assert!(!run(click(true)).is_empty(), "the next click is");
     }
 
     #[test]

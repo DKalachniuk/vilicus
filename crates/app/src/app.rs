@@ -1083,6 +1083,7 @@ impl eframe::App for App {
         #[cfg(not(windows))]
         let native = None;
         sync_window_focus(input, native);
+        terminal::before_frame(ctx);
         if ctx.memory(|m| m.top_modal_layer().is_none())
             && let Some(target) = self.history.keyboard(input, self.selected)
         {
@@ -1638,14 +1639,15 @@ impl App {
         if let (Some((m, id)), Some(sel), Some(term), Some(client)) =
             (self.selected, &selection, term, &self.client)
         {
-            // Nothing reaches the session while a dialog is open.
+            // Nothing reaches the session while a dialog, menu or popup is open.
             let typing = recovery.is_none()
                 && self.onboarding.is_none()
                 && sel.accepts_input()
                 && self.confirm_close.is_none()
                 && !self.projects.is_open()
                 && !self.performance.open
-                && !settings_open;
+                && !settings_open
+                && !terminal::covered(ui.ctx());
             if let Some(path) = term.open_file
                 && let Some(info) = &sel.info
             {
