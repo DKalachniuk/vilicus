@@ -11,6 +11,7 @@ use vilicus_client::{
     MachineConfig,
     machines::{self, is_loopback},
 };
+use vilicus_helper::config::write_atomic;
 
 /// `%APPDATA%\vilicus`.
 pub fn config_dir() -> PathBuf {
@@ -147,6 +148,8 @@ pub fn local_machine(helper_toml: &Path) -> MachineConfig {
 /// `helper_toml` when there is one, which is also written into `machines` (if that fails, it
 /// is used anyway): the app may have created the file before the helper was set up.
 pub fn load_or_create(machines: &Path, helper_toml: &Path) -> Result<Vec<MachineConfig>, String> {
+    #[cfg(unix)]
+    make_private(machines);
     match fs::read_to_string(machines) {
         Ok(text) => {
             let entries = toml::from_str::<ReadFile>(&text)
@@ -160,10 +163,23 @@ pub fn load_or_create(machines: &Path, helper_toml: &Path) -> Result<Vec<Machine
             if let Some(dir) = machines.parent() {
                 fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
-            fs::write(machines, NEW_FILE).map_err(|e| format!("{}: {e}", machines.display()))?;
+            write_atomic(machines, NEW_FILE).map_err(|e| format!("{}: {e}", machines.display()))?;
             Ok(Vec::new())
         }
         Err(e) => Err(format!("{}: {e}", machines.display())),
+    }
+}
+
+/// Takes others' access to `file`, which holds tokens (older builds created it with the default
+/// permissions). It is used anyway if that fails.
+#[cfg(unix)]
+fn make_private(file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(file)
+        && meta.permissions().mode() & 0o077 != 0
+    {
+        let mode = meta.permissions().mode() & 0o700;
+        let _ = fs::set_permissions(file, fs::Permissions::from_mode(mode));
     }
 }
 
@@ -195,7 +211,7 @@ fn fill_local_tokens(
     for span in spans {
         updated.replace_range(span, &quoted);
     }
-    let _ = fs::write(machines, updated);
+    let _ = write_atomic(machines, &updated);
     entries
         .into_iter()
         .map(|e| {
@@ -311,6 +327,55 @@ mod tests {
                 .unwrap()
                 .contains("token = \"abc\" #")
         );
+    }
+
+    #[test]
+    fn filling_a_token_replaces_the_file_in_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, h) = (
+            dir.path().join("machines.toml"),
+            dir.path().join("helper.toml"),
+        );
+        fs::write(&h, "token = \"abc\"\n").unwrap();
+        let text = machine("This PC", "127.0.0.1:7777", "");
+        fs::write(&m, &text).unwrap();
+        // Another name of the file as it is: writing into it would show here, half done too.
+        let old = dir.path().join("old");
+        fs::hard_link(&m, &old).unwrap();
+        load_or_create(&m, &h).unwrap();
+        assert!(fs::read_to_string(&m).unwrap().contains("\"abc\""));
+        assert_eq!(fs::read_to_string(&old).unwrap(), text);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3, "no leftovers");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_read_the_tokens() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (m, h) = (
+            dir.path().join("machines.toml"),
+            dir.path().join("helper.toml"),
+        );
+        let mode = || fs::metadata(&m).unwrap().permissions().mode() & 0o777;
+        let open_up = || fs::set_permissions(&m, fs::Permissions::from_mode(0o644)).unwrap();
+        load_or_create(&m, &h).unwrap();
+        assert_eq!(mode(), 0o600, "created");
+        // An older build made it readable to others.
+        fs::write(&m, machine("Box", "10.0.0.5:7777", "t")).unwrap();
+        open_up();
+        assert_eq!(load_or_create(&m, &h).unwrap().len(), 1);
+        assert_eq!(mode(), 0o600, "existing");
+        fs::write(&h, "token = \"abc\"\n").unwrap();
+        fs::write(&m, machine("This PC", "127.0.0.1:7777", "")).unwrap();
+        open_up();
+        load_or_create(&m, &h).unwrap();
+        assert!(fs::read_to_string(&m).unwrap().contains("\"abc\""));
+        assert_eq!(mode(), 0o600, "rewritten");
+        // Stricter stays as it is.
+        fs::set_permissions(&m, fs::Permissions::from_mode(0o400)).unwrap();
+        load_or_create(&m, &h).unwrap();
+        assert_eq!(mode(), 0o400);
     }
 
     #[test]

@@ -4,13 +4,20 @@
 #[allow(dead_code)] // each test file uses only part of it
 mod common;
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use common::{
-    Helper, Path, Proxy, TIMEOUT, TOKEN, TestClient, connected, free_addr, offline, rows, wait_for,
+    Helper, Path, Proxy, TIMEOUT, TOKEN, TestClient, Wakes, connected, free_addr, machine, offline,
+    rows, wait_for,
 };
 use vilicus_client::{
-    ConnState, DesktopState, MachineState, Outcome, ProjectInfo, SessionInfo, Uuid,
+    Client, ConnState, DesktopState, MachineState, Outcome, ProjectInfo, SessionInfo, Uuid,
 };
 
 fn session(s: &MachineState, id: Uuid) -> Option<&SessionInfo> {
@@ -114,6 +121,35 @@ fn offline_then_online() {
     wait_for(&c, 0, offline, TIMEOUT);
     let _helper = Helper::start_at(addr);
     wait_for(&c, 0, connected, Duration::from_secs(15));
+}
+
+#[test]
+fn a_panic_in_the_network_task_reconnects() {
+    let helper = Helper::start();
+    let wakes = Arc::new(Wakes::default());
+    let panic_next = Arc::new(AtomicBool::new(false));
+    let wake = {
+        let (wakes, panic_next) = (wakes.clone(), panic_next.clone());
+        Arc::new(move || {
+            *wakes.count.lock().unwrap() += 1;
+            wakes.changed.notify_all();
+            // Runs in the machine's task: stands in for a bug anywhere in it.
+            assert!(!panic_next.swap(false, Ordering::SeqCst), "a test panic");
+        })
+    };
+    let client = Client::new(vec![machine("Laptop", helper.addr, TOKEN)], wake);
+    let c = TestClient { client, wakes };
+    wait_for(&c, 0, connected, TIMEOUT);
+    let id = shell_attached(&c);
+
+    panic_next.store(true, Ordering::SeqCst);
+    c.client.input(0, id, b"echo one\r".to_vec(), (100, 30));
+    wait_for(&c, 0, offline, TIMEOUT);
+    // Connected again, with the session attached: it shows its screen and takes input.
+    let shown = |s: &MachineState| connected(s) && has_row(s, id, is_prompt);
+    wait_for(&c, 0, shown, TIMEOUT);
+    c.client.input(0, id, b"echo two\r".to_vec(), (100, 30));
+    wait_for(&c, 0, |s| has_row(s, id, |r| r == "two"), TIMEOUT);
 }
 
 #[test]

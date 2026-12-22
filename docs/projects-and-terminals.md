@@ -115,7 +115,8 @@ See [Restoring work after a restart](workspace-restore.md) for session recovery.
 
 - **Drag** over the console to select text; it is copied when you release the button, and a
   short "Copied" note shows. **Ctrl+C** still goes to the program as an interrupt: the text is
-  already copied on release. In Claude Code (which takes the mouse itself) hold **Shift** while
+  already copied on release. **Ctrl+Insert** copies the shown selection again; it never
+  interrupts. In Claude Code (which takes the mouse itself) hold **Shift** while
   dragging, and for **double-click** (a word) and **triple-click** (a line) too. **Shift+drag**
   copies each displayed row on its own line, including blank lines and rows wrapped at the
   edge of the console. While you are

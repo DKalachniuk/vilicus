@@ -273,6 +273,10 @@ release build of the app takes ~1 min (ARM64 native).
   LogonChoice /t REG_DWORD /d 1 /f`) or accept it and clean up afterwards.
 - **egui text-field focus leak:** Enter/Esc typed in a sidebar text field must not reach the
   session: the pane takes keys only when it had focus in the previous frame (`terminal.rs`).
+- **Menus, popups and dialogs:** while one is open, or was when the frame began (the key or click
+  that closes it), the pane sends nothing (`terminal::before_frame`, `covered`). egui's popups read
+  Esc without consuming it, and the pane takes the free focus back at once, so focus alone
+  doesn't show it.
 - **Links and selection:** vt100 0.18 ignores OSC 8 hyperlinks, so only links visible as text
   (`http://`/`https://`) are found. vt100 raises the scroll offset when output arrives while
   scrolled back; the selection clears only on the pane's own scroll changes, not on that.
@@ -282,8 +286,9 @@ release build of the app takes ~1 min (ARM64 native).
   `logic()`), else drops it. Reads (`?`) are never answered. Claude Code (2.1.x, Windows, no
   `SSH_CONNECTION`) copies a mouse selection with `powershell … Set-Clipboard` on the session's
   computer (2 s timeout, result unchecked) and OSC 52, and says "copied" either way.
-- **Several windows, one session:** the window that last typed sets the session's size; the
-  others show "Fit to my window".
+- **Several windows, one session:** the window that last typed or clicked sets the session's
+  size; the others show "Fit to my window". Mouse motion reported to the program never does
+  (`TermOutput::takes_size`).
 - **Title bar theme:** egui's `set_theme` also forces the native title bar to that theme
   (`Options::sync_window_theme`, on by default); in Windows light mode a forced-dark frame
   draws white-on-white. `install_style` turns the sync off so the frame follows Windows.

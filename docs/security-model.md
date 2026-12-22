@@ -9,7 +9,7 @@ when a device is lost. Report problems privately, see [SECURITY.md](../SECURITY.
 
 | Who | How it proves itself | Encryption | What it can do |
 | --- | --- | --- | --- |
-| This computer's window, `vilicus mcp` (controllers) | The machine's token from `helper.toml`, over loopback | None needed (loopback) | Everything: see, start, type into and end sessions; edit projects and controllers; join or reset the network |
+| This computer's window, `vilicus mcp` (controllers) | The machine's token from `helper.toml`, over loopback or this computer's own `listen` address | None needed (it stays on this computer) | Everything: see, start, type into and end sessions; edit projects and controllers; join or reset the network |
 | A member of your network (another of your machines, or its window) | The network key, in a Noise handshake | Noise (ChaCha20-Poly1305) | Everything, on every member |
 | A window relayed through a member (office/home) | The network key, end to end; the relaying machine can't read it | Noise, end to end | Everything |
 | A machine joining | A six-digit code that both sides compare, approved on a member and on the new machine | Noise | Nothing until approved; then it gets the network key and is a member |
@@ -24,6 +24,9 @@ Notes:
 - **Listening address:** the background part listens on `0.0.0.0:7777` (every interface) by
   default. Prefer your VPN address (`vilicus install --listen <vpn-ip>:7777`) and allow the
   port only on private networks in the firewall. See [installation](installation.md).
+- **This computer's token stays on this computer.** Before sending it, the window, `vilicus mcp`
+  and the web gateway check that the connection reached this computer. While the VPN is off, its
+  address may be another computer's: they then send nothing and show the reason.
 - **Tokens from other computers** are refused once a machine has (or ever had) other members, so
   a copied token stops working when you use the network.
 - **Connections that don't log in** are closed after 10 seconds, and at most 128 from other

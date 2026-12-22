@@ -20,8 +20,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     ops::ControlFlow,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
@@ -83,42 +84,72 @@ pub(crate) async fn run(
     wake: Wake,
     commands: mpsc::UnboundedReceiver<Command>,
 ) {
-    let mut link = Link::new(state.clone(), wake, commands);
-    let mut retry = FIRST_RETRY;
-    let mut first_attempt = true;
+    let mut link = Link::new(state, wake, commands);
+    let mut wait = None;
     loop {
-        // The config as it is now: a rename or new addresses apply from here.
-        let (config, last) = {
-            let s = lock(&state);
-            (s.config.clone(), s.last_address.clone())
-        };
-        // Not under this machine's lock: one lock at a time.
-        let via = config
-            .relay
-            .as_ref()
-            .map(|relay| relay_name(&machines, &state, &relay.address));
-        // The UI's requests are handled meanwhile, so none waits for the connection.
-        let attempt = tokio::select! {
-            result = connect(&config, last.as_deref(), via.as_deref(), Profile::Desktop { first_attempt }) => result,
-            () = link.offline() => return,
-        };
-        first_attempt = false;
-        match attempt {
-            Ok(Login { conn, about }) => {
-                retry = FIRST_RETRY;
-                link.connected(about);
-                match link.online(conn).await {
-                    Some(reason) => link.disconnected(reason),
-                    None => return,
-                }
+        // A panic in here (a bug, or output the screen model can't take) must not end the task:
+        // the machine would look connected for ever.
+        let step = AssertUnwindSafe(attempt(&mut link, &machines, wait)).catch_unwind();
+        let logged_in = match step.await {
+            Ok(ControlFlow::Break(())) => return,
+            Ok(ControlFlow::Continue(logged_in)) => logged_in,
+            Err(_) => {
+                // Waking the UI can be what panics; the state is set by then.
+                let _ = catch_unwind(AssertUnwindSafe(|| link.crashed()));
+                false
             }
-            Err(reason) => link.disconnected(reason),
-        }
+        };
+        wait = Some(match wait {
+            Some(wait) if !logged_in => (wait * 2).min(MAX_RETRY),
+            _ => FIRST_RETRY,
+        });
+    }
+}
+
+/// One attempt to connect, after `wait` (none: the first), and the connection it gives until
+/// that ends. Continues with whether it logged in; breaks when the client is gone.
+async fn attempt(
+    link: &mut Link,
+    machines: &Machines,
+    wait: Option<Duration>,
+) -> ControlFlow<(), bool> {
+    if let Some(wait) = wait {
         tokio::select! {
-            () = sleep(retry) => {}
-            () = link.offline() => return,
+            () = sleep(wait) => {}
+            () = link.offline() => return ControlFlow::Break(()),
         }
-        retry = (retry * 2).min(MAX_RETRY);
+    }
+    // The config as it is now: a rename or new addresses apply from here.
+    let (config, last) = {
+        let s = lock(&link.state);
+        (s.config.clone(), s.last_address.clone())
+    };
+    // Not under this machine's lock: one lock at a time.
+    let via = config
+        .relay
+        .as_ref()
+        .map(|relay| relay_name(machines, &link.state, &relay.address));
+    let profile = Profile::Desktop {
+        first_attempt: wait.is_none(),
+    };
+    // The UI's requests are handled meanwhile, so none waits for the connection.
+    let result = tokio::select! {
+        result = connect(&config, last.as_deref(), via.as_deref(), profile) => result,
+        () = link.offline() => return ControlFlow::Break(()),
+    };
+    match result {
+        Ok(Login { conn, about }) => {
+            link.connected(about);
+            match link.online(conn).await {
+                Some(reason) => link.disconnected(reason),
+                None => return ControlFlow::Break(()),
+            }
+            ControlFlow::Continue(true)
+        }
+        Err(reason) => {
+            link.disconnected(reason);
+            ControlFlow::Continue(false)
+        }
     }
 }
 
@@ -368,21 +399,51 @@ async fn local_stream(address: SocketAddr) -> std::io::Result<TcpStream> {
     TcpStream::connect(address).await
 }
 
-/// Opens the WebSocket to `address`.
-async fn open(address: &str, starting_local: bool) -> Result<Ws, String> {
-    if starting_local
-        && let Ok(addr) = address.parse::<SocketAddr>()
-        && addr.ip().is_loopback()
-    {
-        let stream = local_stream(addr).await.map_err(|e| failed(e.into()))?;
-        stream.set_nodelay(true).map_err(|e| failed(e.into()))?;
-        let (ws, _) = tokio_tungstenite::client_async(
-            format!("ws://{address}/"),
-            MaybeTlsStream::Plain(stream),
-        )
-        .await
-        .map_err(failed)?;
-        return Ok(ws);
+/// Whether the far end `peer` of a connection from `local` is this computer: a loopback
+/// address, or the very address the connection comes from (the helper's own rule).
+fn is_this_computer(peer: IpAddr, local: IpAddr) -> bool {
+    let peer = peer.to_canonical();
+    peer.is_loopback() || peer == local.to_canonical()
+}
+
+/// Opens the WebSocket to this computer's background part over `stream`, connected to
+/// `address`. When `is_here` says its far end is another computer, nothing is sent.
+async fn open_here(
+    stream: TcpStream,
+    address: &str,
+    is_here: fn(IpAddr, IpAddr) -> bool,
+) -> Result<Ws, String> {
+    let (peer, local) = (stream.peer_addr(), stream.local_addr());
+    let (peer, local) = (
+        peer.map_err(|e| failed(e.into()))?,
+        local.map_err(|e| failed(e.into()))?,
+    );
+    if !is_here(peer.ip(), local.ip()) {
+        return Err(format!(
+            "can't connect: {address} is not this computer now (is its VPN connected?), so \
+             nothing was sent"
+        ));
+    }
+    // Typed keys go out one by one; Nagle's algorithm would hold them back.
+    stream.set_nodelay(true).map_err(|e| failed(e.into()))?;
+    let (ws, _) =
+        tokio_tungstenite::client_async(format!("ws://{address}/"), MaybeTlsStream::Plain(stream))
+            .await
+            .map_err(failed)?;
+    Ok(ws)
+}
+
+/// Opens the WebSocket to `address`; with `this_computer`, only when that is this computer.
+/// `starting_local`: its background part may be starting right now (see `local_stream`).
+async fn open(address: &str, this_computer: bool, starting_local: bool) -> Result<Ws, String> {
+    if this_computer {
+        let loopback = address.parse::<SocketAddr>().ok();
+        let stream = match loopback.filter(|a| a.ip().is_loopback()) {
+            Some(addr) if starting_local => local_stream(addr).await,
+            _ => TcpStream::connect(address).await,
+        };
+        let stream = stream.map_err(|e| failed(e.into()))?;
+        return open_here(stream, address, is_this_computer).await;
     }
     // Typed keys go out one by one; Nagle's algorithm would hold them back.
     let (ws, _) = connect_async_with_config(format!("ws://{address}/"), None, true)
@@ -401,12 +462,13 @@ async fn direct(address: &str, config: &MachineConfig, profile: Profile) -> Resu
     let attempt = async {
         let ws = open(
             address,
+            config.this_computer,
             matches!(
                 profile,
                 Profile::Desktop {
                     first_attempt: true
                 }
-            ) && config.key.is_none(),
+            ),
         )
         .await?;
         let (conn, mut about) =
@@ -433,7 +495,7 @@ async fn relayed(
     profile: Profile,
 ) -> Result<Login, String> {
     let attempt = async {
-        let mut ws = open(&relay.address, false).await?;
+        let mut ws = open(&relay.address, true, false).await?;
         let ask = ClientMsg::Relay {
             to,
             token: relay.token.clone(),
@@ -948,6 +1010,13 @@ impl Link {
             s.via = None;
             true
         });
+    }
+
+    /// After a panic in the machine's task: the screens may be half updated, so they go (the
+    /// next connection attaches again and gets fresh ones).
+    fn crashed(&mut self) {
+        lock(&self.state).screens.clear();
+        self.disconnected("internal error; reconnecting".to_owned());
     }
 
     /// Handles the UI's requests while there is no connection; returns when the client is
@@ -1585,11 +1654,51 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             tokio_tungstenite::accept_async(stream).await.unwrap()
         });
-        timeout(CONNECT_TIMEOUT, open(&address, true))
+        timeout(CONNECT_TIMEOUT, open(&address, true, true))
             .await
             .unwrap()
             .unwrap();
         helper.await.unwrap();
+    }
+
+    #[test]
+    fn this_computer_is_loopback_or_the_connections_own_address() {
+        let here = |peer: &str, local: &str| {
+            is_this_computer(peer.parse().unwrap(), local.parse().unwrap())
+        };
+        assert!(here("127.0.0.1", "127.0.0.1"));
+        assert!(here("::1", "::1"));
+        assert!(here("::ffff:127.0.0.1", "10.0.0.2"));
+        // Its VPN address, from itself.
+        assert!(here("100.64.0.5", "100.64.0.5"));
+        assert!(here("::ffff:100.64.0.5", "100.64.0.5"));
+        assert!(here("fd00::5", "fd00::5"));
+        // The VPN is off and the address is someone else's.
+        assert!(!here("100.64.0.5", "192.168.1.20"));
+        assert!(!here("::ffff:100.64.0.5", "::ffff:192.168.1.20"));
+        assert!(!here("fd00::5", "fd00::6"));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_to_another_computer_at_this_computers_address() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let far_end = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut got = vec![0; 1024];
+            let n = stream.read(&mut got).await.unwrap_or(0);
+            String::from_utf8_lossy(&got[..n]).into_owned()
+        });
+        let stream = TcpStream::connect(&address).await.unwrap();
+        // A loopback connection stands in for one that reached another computer.
+        let why = open_here(stream, &address, |_, _| false).await.err();
+        assert_eq!(far_end.await.unwrap(), "", "nothing was sent");
+        let why = why.expect("refused");
+        assert!(
+            why.contains(&address) && why.contains("not this computer"),
+            "{why}"
+        );
     }
 
     struct Fixture {
