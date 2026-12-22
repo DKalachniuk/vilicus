@@ -1671,11 +1671,13 @@ impl App {
                 self.downloads.start(client, m, &sel.machine, target);
             }
             let mut input = if typing { term.input } else { Vec::new() };
+            let mut takes_size = term.takes_size;
             let _timing = header_action.as_ref().map(|a| ui_action(a.log_name()));
             match header_action {
                 Some(HeaderAction::Send(bytes)) => {
                     if typing {
                         input.extend(bytes);
+                        takes_size = true;
                         if let Some(screen) = client.lock(m).screens.get_mut(&id) {
                             screen.set_scroll(0);
                         }
@@ -1695,7 +1697,11 @@ impl App {
                 let _timing = ui_action("terminal.input");
                 frame.input_batches = 1;
                 frame.input_bytes = input.len() as u64;
-                client.input(m, id, input, term.pane);
+                if takes_size {
+                    client.input(m, id, input, term.pane);
+                } else {
+                    client.input_without_resize(m, id, input);
+                }
             }
             if term.fit && !sel.offline {
                 let _timing = ui_action("terminal.fit");

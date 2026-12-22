@@ -286,8 +286,9 @@ release build of the app takes ~1 min (ARM64 native).
   `logic()`), else drops it. Reads (`?`) are never answered. Claude Code (2.1.x, Windows, no
   `SSH_CONNECTION`) copies a mouse selection with `powershell … Set-Clipboard` on the session's
   computer (2 s timeout, result unchecked) and OSC 52, and says "copied" either way.
-- **Several windows, one session:** the window that last typed sets the session's size; the
-  others show "Fit to my window".
+- **Several windows, one session:** the window that last typed or clicked sets the session's
+  size; the others show "Fit to my window". Mouse motion reported to the program never does
+  (`TermOutput::takes_size`).
 - **Title bar theme:** egui's `set_theme` also forces the native title bar to that theme
   (`Options::sync_window_theme`, on by default); in Windows light mode a forced-dark frame
   draws white-on-white. `install_style` turns the sync off so the frame follows Windows.

@@ -23,6 +23,8 @@ use crate::theme::{self, color};
 pub struct TermOutput {
     /// Bytes typed or pasted into the pane, for the session.
     pub input: Vec<u8>,
+    /// `input` is more than mouse motion: the session takes this pane's size.
+    pub takes_size: bool,
     /// The grid (cols, rows) that fits the pane.
     pub pane: (u16, u16),
     /// "Fit to my window" was pressed.
@@ -153,6 +155,7 @@ pub fn show(
     let pane = pane_grid(inner, cell);
     let mut out = TermOutput {
         input: Vec::new(),
+        takes_size: false,
         pane,
         fit: false,
         copied_selection: false,
@@ -235,6 +238,8 @@ pub fn show(
     let mut mods = before(ui.ctx()).modifiers;
     // The event before was Ctrl+Insert: the copy after it is the same key press.
     let mut inserted = false;
+    // Bytes of `out.input` that only report the pointer moving.
+    let mut motion = 0;
     ui.input(|i| {
         let report = |out: &mut Vec<u8>, action, at: (u16, u16), m: &egui::Modifiers| {
             let mods = Mods {
@@ -437,7 +442,9 @@ pub fn show(
                             Some(b) => MouseAction::Drag(b),
                             None => MouseAction::Move,
                         };
+                        let before = out.input.len();
                         report(&mut out.input, action, cell, &i.modifiers);
+                        motion += out.input.len() - before;
                         mouse.last = at;
                     }
                 }
@@ -476,6 +483,7 @@ pub fn show(
             )
         });
     }
+    out.takes_size = out.input.len() > motion;
     if !reporting {
         mouse = MouseState::default();
     }
@@ -1991,6 +1999,40 @@ mod tests {
         // …but Shift keeps clicks and the wheel in the pane.
         assert!(pane_frame(&ctx, &mut screen, vec![button(at, true, Modifiers::SHIFT)]).is_empty());
         assert!(pane_frame(&ctx, &mut screen, vec![wheel(1.0, Modifiers::SHIFT)]).is_empty());
+    }
+
+    #[test]
+    fn moving_the_mouse_over_the_pane_does_not_take_the_sessions_size() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        // Every move is reported, as Claude Code asks.
+        screen.process(b"\x1b[?1003h\x1b[?1006h");
+        let (a, b) = (Pos2::new(500.0, 300.0), Pos2::new(300.0, 200.0));
+        let mut frame = |events| {
+            let mut got = (false, false);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(raw, |ui| {
+                let out = show(ui, Id::unique("test"), Some(&mut screen), false, Ok("Open"));
+                got.0 |= !out.input.is_empty();
+                got.1 |= out.takes_size;
+            });
+            full.textures_delta.clear();
+            got
+        };
+        frame(vec![Event::PointerMoved(a)]);
+        assert_eq!(frame(vec![Event::PointerMoved(b)]), (true, false), "hover");
+        let press = button(b, true, Modifiers::NONE);
+        assert_eq!(frame(vec![press]), (true, true), "press");
+        assert_eq!(frame(vec![Event::PointerMoved(a)]), (true, false), "drag");
+        let release = button(a, false, Modifiers::NONE);
+        assert_eq!(frame(vec![release]), (true, true), "release");
+        assert_eq!(frame(vec![wheel(1.0, Modifiers::NONE)]), (true, true));
+        let typed = vec![Event::PointerMoved(b), Event::Text("a".into())];
+        assert_eq!(frame(typed), (true, true), "typing");
     }
 
     #[test]
