@@ -20,7 +20,9 @@ use vilicus_protocol::FailedUpdate;
 
 use crate::{log, update};
 
-/// What `update-watch` takes: `--exe --last-good --build --failed-file`.
+/// What `update-watch` takes: `--exe --last-good --build --failed-file`, and the `--listen` and
+/// `--shell` the old background part was started with. Its token override comes in the
+/// environment (`VILICUS_TOKEN`), never on a command line.
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct WatchArgs {
     /// The installed exe, which the watcher starts as the new background part
@@ -35,6 +37,12 @@ pub struct WatchArgs {
     /// The file the failed build is recorded in
     #[arg(long)]
     pub failed_file: PathBuf,
+    /// The background part's own `--listen`, passed on to every start
+    #[arg(long)]
+    pub listen: Option<String>,
+    /// The background part's own `--shell`, passed on to every start
+    #[arg(long)]
+    pub shell: Option<String>,
 }
 
 fn parse_build(text: &str) -> Result<BuildId, String> {
@@ -44,7 +52,7 @@ fn parse_build(text: &str) -> Result<BuildId, String> {
 impl WatchArgs {
     /// These values as the arguments that follow `update-watch`.
     pub fn to_args(&self) -> Vec<OsString> {
-        vec![
+        let mut args: Vec<OsString> = vec![
             "--exe".into(),
             self.exe.clone().into(),
             "--last-good".into(),
@@ -53,7 +61,24 @@ impl WatchArgs {
             self.build.as_str().into(),
             "--failed-file".into(),
             self.failed_file.clone().into(),
-        ]
+        ];
+        args.extend(self.options());
+        args
+    }
+
+    /// The command line of the background part, for the new build and for a rollback alike.
+    fn background_args(&self) -> Vec<OsString> {
+        let mut args = vec!["background".into()];
+        args.extend(self.options());
+        args
+    }
+
+    /// `--listen` and `--shell` as given to the old background part. Every build takes them.
+    fn options(&self) -> Vec<OsString> {
+        [("--listen=", &self.listen), ("--shell=", &self.shell)]
+            .into_iter()
+            .filter_map(|(flag, value)| Some(format!("{flag}{}", value.as_ref()?).into()))
+            .collect()
     }
 }
 
@@ -84,8 +109,8 @@ pub trait Ops {
     /// Gets ready to see the next child come up (`Local\VilicusUp`): before it starts, as the
     /// event exists only while a handle on it is open.
     fn watch_up(&mut self) -> io::Result<()>;
-    /// Starts a background part from `exe`, which becomes the current child.
-    fn start(&mut self, exe: &Path) -> io::Result<()>;
+    /// Starts `exe` with `args` (a background part), which becomes the current child.
+    fn start(&mut self, exe: &Path, args: &[OsString]) -> io::Result<()>;
     /// True if the current child said it is up within `within`; false on timeout (or if it
     /// ended first).
     fn wait_up(&mut self, within: Duration) -> bool;
@@ -132,7 +157,10 @@ pub fn run(args: &WatchArgs, times: &Times, ops: &mut impl Ops) -> Outcome {
         ));
     }
     // Only this start needs `Up`: the rollback's start is not judged.
-    if let Err(e) = ops.watch_up().and_then(|()| ops.start(&args.exe)) {
+    if let Err(e) = ops
+        .watch_up()
+        .and_then(|()| ops.start(&args.exe, &args.background_args()))
+    {
         return rollback(args, ops, format!("couldn't start: {e}"));
     }
     log::line("update: started the new background part, waiting for it to come up");
@@ -228,7 +256,7 @@ fn rollback(args: &WatchArgs, ops: &mut impl Ops, reason: String) -> Outcome {
     }
     // Never the failed build: from its own path (this watcher's image) when it isn't back.
     let good = if back { &args.exe } else { &args.last_good };
-    match ops.start(good) {
+    match ops.start(good, &args.background_args()) {
         Ok(()) => log::line(format!(
             "update: started the last good build again from {}",
             good.display()
@@ -244,7 +272,11 @@ fn rollback(args: &WatchArgs, ops: &mut impl Ops, reason: String) -> Outcome {
 /// The `update-watch` subcommand: the real watch. Always ends normally.
 #[cfg(windows)]
 pub fn run_real(args: &WatchArgs) {
-    let outcome = run(args, &Times::REAL, &mut WindowsOps::default());
+    let mut ops = WindowsOps {
+        token: std::env::var("VILICUS_TOKEN").ok(),
+        ..Default::default()
+    };
+    let outcome = run(args, &Times::REAL, &mut ops);
     log::line(format!("update: finished: {outcome:?}"));
 }
 
@@ -262,6 +294,8 @@ const POLL: Duration = Duration::from_millis(200);
 struct WindowsOps {
     child: Option<std::process::Child>,
     waiter: Option<crate::signal::Waiter>,
+    /// The token the old background part was given, for the ones started here.
+    token: Option<String>,
 }
 
 #[cfg(windows)]
@@ -288,8 +322,11 @@ impl Ops for WindowsOps {
         Ok(())
     }
 
-    fn start(&mut self, exe: &Path) -> io::Result<()> {
-        self.child = Some(crate::autostart::start_background_process(exe)?);
+    fn start(&mut self, exe: &Path, args: &[OsString]) -> io::Result<()> {
+        let token = self.token.as_deref();
+        self.child = Some(crate::autostart::start_background_process(
+            exe, args, token,
+        )?);
         Ok(())
     }
 
@@ -373,6 +410,8 @@ mod tests {
         /// Answer of `wait_exit(ZERO)`, asked after a failed `wait_up`.
         exit_now: Option<Option<u32>>,
         calls: Vec<String>,
+        /// The arguments of each start.
+        start_args: Vec<Vec<OsString>>,
         failed_file: PathBuf,
         /// The failed list as the latest start found it.
         recorded_at_restart: Option<Vec<FailedUpdate>>,
@@ -398,6 +437,7 @@ mod tests {
                 exit: None,
                 exit_now: None,
                 calls: Vec::new(),
+                start_args: Vec::new(),
                 failed_file: failed_file.to_owned(),
                 recorded_at_restart: None,
             }
@@ -426,8 +466,9 @@ mod tests {
             self.calls.push("watch_up".into());
             next_result(&mut self.watch_up_results)
         }
-        fn start(&mut self, exe: &Path) -> io::Result<()> {
+        fn start(&mut self, exe: &Path, args: &[OsString]) -> io::Result<()> {
             self.calls.push(format!("start {}", exe.display()));
+            self.start_args.push(args.to_vec());
             self.recorded_at_restart = Some(update::read_failed(&self.failed_file));
             next_result(&mut self.start_results)
         }
@@ -474,6 +515,8 @@ mod tests {
             last_good: dir.join("vilicus-last-good.exe"),
             build: build(),
             failed_file: dir.join("failed.toml"),
+            listen: None,
+            shell: None,
         }
     }
 
@@ -705,12 +748,36 @@ mod tests {
     }
 
     #[test]
+    fn the_old_parts_options_reach_the_new_build_and_the_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = args(dir.path());
+        let mut ops = FakeOps::new(&a.failed_file);
+        run(&a, &TIMES, &mut ops);
+        assert_eq!(ops.start_args, [vec![OsString::from("background")]]);
+
+        a.listen = Some("100.64.0.5:7777".into());
+        a.shell = Some(r"C:\Program Files\PowerShell\7\pwsh.exe".into());
+        let mut ops = FakeOps::new(&a.failed_file);
+        ops.up = false;
+        run(&a, &TIMES, &mut ops);
+        let expected = [
+            "background",
+            "--listen=100.64.0.5:7777",
+            r"--shell=C:\Program Files\PowerShell\7\pwsh.exe",
+        ]
+        .map(OsString::from);
+        assert_eq!(ops.start_args, [&expected, &expected]);
+    }
+
+    #[test]
     fn args_round_trip_through_the_cli() {
         let a = WatchArgs {
             exe: PathBuf::from(r"C:\Program Files\vilicus\vilicus.exe"),
             last_good: PathBuf::from(r"C:\x y\vilicus-last-good.exe"),
             build: build(),
             failed_file: PathBuf::from(r"C:\data\failed.toml"),
+            listen: Some("100.64.0.5:7777".into()),
+            shell: Some("-odd shell.exe".into()),
         };
         let mut argv: Vec<OsString> = vec!["vilicus".into()];
         argv.extend(a.to_args());

@@ -243,7 +243,10 @@ release build of the app takes ~1 min (ARM64 native).
 - **The watcher runs from the last-good exe:** after an install the old exe is renamed to
   `vilicus-old-<time>.exe` and the watcher runs from that image (found through a handle held
   since start-up, not the file now at the exe's name: a rebuild may have replaced it). It never
-  ends a process by a bare id and waits for `Local\VilicusHelper` to be free first.
+  ends a process by a bare id and waits for `Local\VilicusHelper` to be free first. It starts
+  the new build, and the old one in a rollback, with the `--listen` and `--shell` the old
+  background part was given; its token override goes through the watcher's environment
+  (`VILICUS_TOKEN`), never a command line, log or file.
 - **Leftovers:** `vilicus-old-*`, `vilicus-failed-*` and `vilicus-update-*.tmp` next to the exe
   are removed by `update::clean_dir` at start-up, and `build-release.ps1` removes
   `vilicus-old-*` in `dist`, each only when nothing runs from the file any more.

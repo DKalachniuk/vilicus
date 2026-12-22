@@ -222,6 +222,8 @@ download fails, Vilicus logs the error and tries again at the next check.
   next to the new one as `vilicus-old-<time>.exe` until nothing runs from it any more.
 - **Upgrading from a version that relied on other machines** requires installing a release
   with GitHub checks on each PC once. Windows no longer send executables to connected machines.
+- **Options** given to `vilicus background` itself (`--listen`, `--shell`, `--token` or
+  `VILICUS_TOKEN`) stay in force after an update and after a rollback.
 - **Restart:** when the background part on this PC runs a newer build than the window, the window
   shows `Vilicus was updated` with a **Restart** button; it closes and starts the new one.
 - **Trial and rollback:** the new background part has 10 minutes to prove itself. It must come up

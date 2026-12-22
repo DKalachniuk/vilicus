@@ -380,11 +380,28 @@ const HOST_FLAGS: [u32; 2] = BACKGROUND_FLAGS;
 #[cfg(windows)]
 pub const SPAWN_HOST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// [`detached_command`] of a process that passes a background part's token override on (the
+/// update watcher and the background parts it starts): in the environment, as a command line
+/// can be read by other users.
+#[cfg(any(windows, test))]
+fn command_with_token(exe: &Path, args: &[OsString], token: Option<&str>) -> Command {
+    let mut command = detached_command(exe, args);
+    if let Some(token) = token {
+        command.env("VILICUS_TOKEN", token);
+    }
+    command
+}
+
 /// Starts `exe` with `args` now, with the given creation flags and no standard handles.
 #[cfg(windows)]
 fn spawn_child<S: AsRef<OsStr>>(exe: &Path, args: &[S], flags: u32) -> io::Result<Child> {
+    spawn_detached(detached_command(exe, args), flags)
+}
+
+#[cfg(windows)]
+fn spawn_detached(mut command: Command, flags: u32) -> io::Result<Child> {
     use std::{os::windows::process::CommandExt, process::Stdio};
-    detached_command(exe, args)
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -465,32 +482,45 @@ pub fn spawn_background(exe: &Path) -> io::Result<()> {
     detached_unix(exe, &["background"]).spawn().map(drop)
 }
 
-/// Starts `exe background` like [`spawn_background`], but directly and returning the child, so
-/// the update watcher can wait on that process (no `spawn-background` in between).
+/// Starts `exe` with `args` (`background` and its options) like [`spawn_background`], but
+/// directly and returning the child, so the update watcher can wait on that process (no
+/// `spawn-background` in between). `token` overrides the one in `helper.toml`.
 #[cfg(windows)]
-pub fn start_background_process(exe: &Path) -> io::Result<Child> {
+pub fn start_background_process(
+    exe: &Path,
+    args: &[OsString],
+    token: Option<&str>,
+) -> io::Result<Child> {
     first_allowed(&BACKGROUND_FLAGS, |flags| {
-        spawn_child(exe, &["background"], flags)
+        spawn_detached(command_with_token(exe, args, token), flags)
     })
 }
 
 #[cfg(not(windows))]
-pub fn start_background_process(_exe: &Path) -> io::Result<std::process::Child> {
+pub fn start_background_process(
+    _exe: &Path,
+    _args: &[OsString],
+    _token: Option<&str>,
+) -> io::Result<std::process::Child> {
     Err(io::Error::other("only supported on Windows"))
 }
 
 /// Starts `from update-watch <args>` detached and, where the caller's job allows it, out of
 /// that job, like [`spawn_background`]; returns at once. The watcher outlives the process that
-/// starts it (which is about to be replaced).
+/// starts it (which is about to be replaced). `token` is the background part's override, for the
+/// watcher to pass on.
 #[cfg(windows)]
-pub fn spawn_watcher(from: &Path, args: &[OsString]) -> io::Result<()> {
+pub fn spawn_watcher(from: &Path, args: &[OsString], token: Option<&str>) -> io::Result<()> {
     let mut all: Vec<OsString> = vec!["update-watch".into()];
     all.extend_from_slice(args);
-    first_allowed(&BACKGROUND_FLAGS, |flags| spawn_child(from, &all, flags)).map(drop)
+    first_allowed(&BACKGROUND_FLAGS, |flags| {
+        spawn_detached(command_with_token(from, &all, token), flags)
+    })
+    .map(drop)
 }
 
 #[cfg(not(windows))]
-pub fn spawn_watcher(_from: &Path, _args: &[OsString]) -> io::Result<()> {
+pub fn spawn_watcher(_from: &Path, _args: &[OsString], _token: Option<&str>) -> io::Result<()> {
     Err(io::Error::other("only supported on Windows"))
 }
 
@@ -1136,6 +1166,22 @@ mod tests {
         // Denied every time: the last error.
         let r: io::Result<u32> = first_allowed(&[1, 2], |_| Err(denied()));
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_token_override_is_passed_on_in_the_environment_only() {
+        let args = ["background".into(), "--listen=1.2.3.4:7777".into()];
+        let token = |cmd: &Command| {
+            cmd.get_envs()
+                .find(|(name, _)| *name == "VILICUS_TOKEN")
+                .and_then(|(_, value)| value.map(|v| v.to_owned()))
+        };
+        let cmd = command_with_token(Path::new("v.exe"), &args, Some("secret123abc"));
+        assert_eq!(token(&cmd), Some("secret123abc".into()));
+        assert!(cmd.get_args().eq(args.iter()));
+        // None given: the background part reads helper.toml, whatever this process inherited.
+        let cmd = command_with_token(Path::new("v.exe"), &args, None);
+        assert_eq!(token(&cmd), None);
     }
 
     #[test]

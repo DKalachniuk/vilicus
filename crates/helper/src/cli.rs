@@ -438,8 +438,15 @@ fn background(args: RunArgs, console: bool, start_web: StartWeb) -> anyhow::Resu
         migrate_old_entry(exe);
     }
     // Without this exe's path nothing can be installed: skip automatic updates.
+    // An update passes this part's own options on: they may be nowhere else.
     #[cfg(windows)]
-    let update = exe.as_ref().ok().map(|exe| update_config(exe));
+    let update = {
+        let given = RunArgs {
+            token: (args.token.clone()).or_else(|| std::env::var("VILICUS_TOKEN").ok()),
+            ..args.clone()
+        };
+        exe.as_ref().ok().map(|exe| update_config(exe, given))
+    };
     #[cfg(unix)]
     let update = None;
     let claude = exe.as_ref().ok().and_then(|exe| claude_config(exe));
@@ -623,9 +630,9 @@ fn claude_config(exe: &Path) -> Option<ClaudeConfig> {
 }
 
 /// How the background part running from `exe` takes updates: its own build, a handle on its
-/// image and the hand-over to the watcher (`hand_over`).
+/// image and the hand-over to the watcher (`hand_over`), with the options it was `given`.
 #[cfg(windows)]
-fn update_config(exe: &Path) -> UpdateConfig {
+fn update_config(exe: &Path, given: RunArgs) -> UpdateConfig {
     // Also keeps this exe's build stamp linked in.
     let build = vilicus_build::current();
     let running = build.as_ref().map(|b| b.id.clone());
@@ -643,7 +650,7 @@ fn update_config(exe: &Path) -> UpdateConfig {
     cfg.quiet = update::QUIET;
     cfg.on_placed = Some(Arc::new(
         move |hub: &Hub, placed: Placed, build: BuildId| {
-            hand_over(hub, placed, build, &failed_file, running.as_ref())
+            hand_over(hub, placed, build, &failed_file, running.as_ref(), &given)
         },
     ));
     cfg
@@ -660,14 +667,18 @@ fn hand_over(
     build: BuildId,
     failed_file: &Path,
     running: Option<&BuildId>,
+    given: &RunArgs,
 ) {
     let args = WatchArgs {
         exe: placed.exe.clone(),
         last_good: placed.last_good.clone(),
         build: build.clone(),
         failed_file: failed_file.to_owned(),
+        listen: given.listen.clone(),
+        shell: given.shell.clone(),
     };
-    if let Err(e) = autostart::spawn_watcher(&placed.last_good, &args.to_args()) {
+    let token = given.token.as_deref();
+    if let Err(e) = autostart::spawn_watcher(&placed.last_good, &args.to_args(), token) {
         if let Err(e) = update::put_back(&placed) {
             log::line(format!("update: couldn't put the previous exe back: {e}"));
         }
