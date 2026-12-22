@@ -102,7 +102,7 @@ Use the project’s **Instructions** field for project context, tasks, and timin
 
 Another project could use “Every hour, check my open PRs, resolve merge conflicts, and address outstanding review comments. Run the affected tests before pushing fixes.”
 
-An enabled project controller reads its saved instructions and starts work as soon as its agent is ready. Editing those instructions starts a fresh controller with the updated assignment. For recurring work it can start a named worker on its own machine and use `set_task_repeat` to send the same instruction at the requested interval. The default is 30 minutes when you ask for periodic work without specifying a cadence. Each pass waits for an idle worker. Missed intervals produce one pass when work resumes. Turning the controller off stops its repeats.
+An enabled project controller reads its saved instructions and starts work as soon as its agent is ready. Editing those instructions starts a fresh controller with the updated assignment. For recurring work it can start a named worker on its own machine and use `set_task_repeat` to send the same instruction at the requested interval. The default is 30 minutes when you ask for periodic work without specifying a cadence. Each pass waits for an idle worker. Missed intervals produce one pass when work resumes. The controller's next session takes over the repeats, also after a restart. Turning the controller off stops them; turned on again, it takes them up where they were, and can change or end them.
 
 **Pause controllers** (feed header, or the tray's menu) interrupts every controller that is
 working and holds what would be typed into them until **Resume controllers**. The feed shows

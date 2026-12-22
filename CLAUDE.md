@@ -435,6 +435,10 @@ release build of the app takes ~1 min (ARM64 native).
   - **Cron and daylight saving** (`scheduler::next_cron`): an expression that names every hour
     follows real time; any other goes by the local time (a skipped time is due right after the
     gap, a repeated one the first time only).
+  - **Worker repeats** (`set_task_repeat`) belong to the project's controller, not to the session
+    that set them: `Record::repeat_if_due` sends one for whichever session runs the project's
+    controller here now, and nothing while none does. `TaskRepeat.controller` is kept for older
+    builds, which send only for that session.
   - **Workers and schedules:** worker sessions have the scheduler MCP tools for the root
     controller on their machine (default) and their own project's controller (`project`).
   - **`vilicus mcp`:** dispatched before everything else in `main.rs`; writes only JSON-RPC to
