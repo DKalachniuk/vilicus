@@ -305,6 +305,11 @@ release build of the app takes ~1 min (ARM64 native).
     (`Hub::network_broken` says why) but counts as a former member, never overwrites the file,
     and says so in the tray (tooltip, a notification at start) and to this computer's windows
     (an `error` without a request right after `auth_ok`, shown as the machine's error).
+  - **Connections logging in are capped** (`server::Logins`): 256 from this computer, and apart
+    from those 128 from other computers, 32 per address; one more is closed at once. A place is
+    given back when the login is over. Before a login a 14-byte frame header makes tungstenite
+    reserve up to the 4 MiB message limit, which can't be smaller until then: tokio-tungstenite
+    fixes it when the connection is accepted, and a logged-in client's paste needs it.
   - **The key goes only to this computer's window:** `NetworkInfo.key` is pushed only to a plain
     token connection from this computer that announced `network`; never to a secure or relayed
     connection, never to logs, `Debug` or the UI.
@@ -328,7 +333,9 @@ release build of the app takes ~1 min (ARM64 native).
   - **Joins:** only the joining machine asks; it completes only when a member pressed Approve and
     the joining window pressed Codes match (either order, 120 s). 1 request per joining machine,
     3 per network; a member takes at most 10 join-mode connections per rolling 120 s (any
-    outcome). A machine still listed may re-join when it has no live link here.
+    outcome). A machine still listed may re-join when it has no live link here. Both sides save
+    first: the asking machine joins only once `network.toml` holds the network, and a member
+    writes `was_member` before the key goes out (undone if the machine never takes it).
   - **Identity check and overlapping private addresses:** the same 192.168.x.x address can reach
     different members at home and at the office. Every try (links and windows) checks the machine
     id on the far end's `Hello` / `auth_ok`; a different id means "not this address", it is never
