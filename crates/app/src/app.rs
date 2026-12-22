@@ -474,6 +474,7 @@ impl App {
         }
         self.performance.client_reset();
         self.downloads.client_reset();
+        self.feed.client_reset();
         self.restore = self.selection_to_save();
         self.saved_forms = self.forms_to_save();
         self.client = None;
