@@ -104,28 +104,56 @@ fn split_command(cmd: &str) -> Vec<String> {
     tokens
 }
 
-/// The data of `value` under `key`; `None` when it does not exist.
+/// The text of `value` under `key` (`HKCU\...`); `None` when it does not exist or is no
+/// `REG_SZ`. Read through the API: `reg.exe` prints in the console's code page, which can't
+/// hold every path.
+#[cfg(windows)]
 pub fn read(key: &str, value: &str) -> io::Result<Option<String>> {
-    let out = reg_output(&["query", key, "/v", value])?;
-    if !out.status.success() {
-        return Ok(None);
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE,
+        },
+        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let subkey = key
+        .strip_prefix(r"HKCU\")
+        .ok_or_else(|| io::Error::other(format!("not a key of this user: {key}")))?;
+    let (subkey, value) = (wide(subkey), wide(value));
+    let mut data = vec![0u16; 512];
+    loop {
+        let mut bytes = (data.len() * 2) as u32;
+        // SAFETY: NUL-terminated names and a buffer of the size given; all outlive the call.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        match status {
+            // The text ends at its NUL, which the call always adds.
+            ERROR_SUCCESS => {
+                let len = data.iter().position(|&u| u == 0).unwrap_or(data.len());
+                return String::from_utf16(&data[..len])
+                    .map(Some)
+                    .map_err(io::Error::other);
+            }
+            ERROR_FILE_NOT_FOUND | ERROR_UNSUPPORTED_TYPE => return Ok(None),
+            // `bytes` is the size needed; double it at least, as the value may grow meanwhile.
+            ERROR_MORE_DATA => data.resize((bytes as usize / 2 + 1).max(data.len() * 2), 0),
+            e => return Err(io::Error::from_raw_os_error(e as i32)),
+        }
     }
-    Ok(parse_reg_query(
-        &String::from_utf8_lossy(&out.stdout),
-        value,
-    ))
 }
 
-/// The data after `REG_SZ` on the `reg query` line whose first word is `value`.
-fn parse_reg_query(output: &str, value: &str) -> Option<String> {
-    output.lines().find_map(|line| {
-        let rest = line.trim_start().strip_prefix(value)?;
-        if !rest.starts_with(char::is_whitespace) {
-            return None;
-        }
-        let data = rest.trim_start().strip_prefix("REG_SZ")?;
-        Some(data.trim().to_string())
-    })
+#[cfg(not(windows))]
+pub fn read(_key: &str, _value: &str) -> io::Result<Option<String>> {
+    Err(io::Error::other("only supported on Windows"))
 }
 
 pub fn write(key: &str, value: &str, cmd: &str) -> io::Result<()> {
@@ -352,11 +380,28 @@ const HOST_FLAGS: [u32; 2] = BACKGROUND_FLAGS;
 #[cfg(windows)]
 pub const SPAWN_HOST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// [`detached_command`] of a process that passes a background part's token override on (the
+/// update watcher and the background parts it starts): in the environment, as a command line
+/// can be read by other users.
+#[cfg(any(windows, test))]
+fn command_with_token(exe: &Path, args: &[OsString], token: Option<&str>) -> Command {
+    let mut command = detached_command(exe, args);
+    if let Some(token) = token {
+        command.env("VILICUS_TOKEN", token);
+    }
+    command
+}
+
 /// Starts `exe` with `args` now, with the given creation flags and no standard handles.
 #[cfg(windows)]
 fn spawn_child<S: AsRef<OsStr>>(exe: &Path, args: &[S], flags: u32) -> io::Result<Child> {
+    spawn_detached(detached_command(exe, args), flags)
+}
+
+#[cfg(windows)]
+fn spawn_detached(mut command: Command, flags: u32) -> io::Result<Child> {
     use std::{os::windows::process::CommandExt, process::Stdio};
-    detached_command(exe, args)
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -437,32 +482,45 @@ pub fn spawn_background(exe: &Path) -> io::Result<()> {
     detached_unix(exe, &["background"]).spawn().map(drop)
 }
 
-/// Starts `exe background` like [`spawn_background`], but directly and returning the child, so
-/// the update watcher can wait on that process (no `spawn-background` in between).
+/// Starts `exe` with `args` (`background` and its options) like [`spawn_background`], but
+/// directly and returning the child, so the update watcher can wait on that process (no
+/// `spawn-background` in between). `token` overrides the one in `helper.toml`.
 #[cfg(windows)]
-pub fn start_background_process(exe: &Path) -> io::Result<Child> {
+pub fn start_background_process(
+    exe: &Path,
+    args: &[OsString],
+    token: Option<&str>,
+) -> io::Result<Child> {
     first_allowed(&BACKGROUND_FLAGS, |flags| {
-        spawn_child(exe, &["background"], flags)
+        spawn_detached(command_with_token(exe, args, token), flags)
     })
 }
 
 #[cfg(not(windows))]
-pub fn start_background_process(_exe: &Path) -> io::Result<std::process::Child> {
+pub fn start_background_process(
+    _exe: &Path,
+    _args: &[OsString],
+    _token: Option<&str>,
+) -> io::Result<std::process::Child> {
     Err(io::Error::other("only supported on Windows"))
 }
 
 /// Starts `from update-watch <args>` detached and, where the caller's job allows it, out of
 /// that job, like [`spawn_background`]; returns at once. The watcher outlives the process that
-/// starts it (which is about to be replaced).
+/// starts it (which is about to be replaced). `token` is the background part's override, for the
+/// watcher to pass on.
 #[cfg(windows)]
-pub fn spawn_watcher(from: &Path, args: &[OsString]) -> io::Result<()> {
+pub fn spawn_watcher(from: &Path, args: &[OsString], token: Option<&str>) -> io::Result<()> {
     let mut all: Vec<OsString> = vec!["update-watch".into()];
     all.extend_from_slice(args);
-    first_allowed(&BACKGROUND_FLAGS, |flags| spawn_child(from, &all, flags)).map(drop)
+    first_allowed(&BACKGROUND_FLAGS, |flags| {
+        spawn_detached(command_with_token(from, &all, token), flags)
+    })
+    .map(drop)
 }
 
 #[cfg(not(windows))]
-pub fn spawn_watcher(_from: &Path, _args: &[OsString]) -> io::Result<()> {
+pub fn spawn_watcher(_from: &Path, _args: &[OsString], _token: Option<&str>) -> io::Result<()> {
     Err(io::Error::other("only supported on Windows"))
 }
 
@@ -689,24 +747,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_reg_query_finds_the_value() {
-        let out = [
-            "",
-            r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run",
-            r#"    Vilicus    REG_SZ    "C:\v\vilicus.exe" background"#,
-            "",
-        ]
-        .join("\r\n");
-        let out = out.as_str();
-        assert_eq!(
-            parse_reg_query(out, "Vilicus").as_deref(),
-            Some(r#""C:\v\vilicus.exe" background"#)
-        );
-        assert_eq!(parse_reg_query(out, "VilicusHelper"), None);
-        assert_eq!(parse_reg_query(out, "Other"), None);
-    }
-
-    #[test]
     fn options_of_old_and_new_commands() {
         assert_eq!(
             options_of(
@@ -843,6 +883,20 @@ mod tests {
         assert_eq!(
             config::load_or_create_token(&s.helper_toml()).unwrap(),
             ("abc".into(), false)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shell_path_with_any_letters_survives_the_migration() {
+        let s = Scratch::new("Letters");
+        let shell = r"C:\Users\Jürgen 日本\pwsh.exe";
+        let old = format!(r#""C:\old\vilicus-helper.exe" run --shell "{shell}""#);
+        write(&s.run, OLD_VALUE, &old).unwrap();
+        on_background_start(s.keys(), Path::new(EXE), &s.helper_toml()).unwrap();
+        assert_eq!(
+            config::load_options(&s.helper_toml()).unwrap(),
+            options(None, Some(shell))
         );
     }
 
@@ -1112,6 +1166,22 @@ mod tests {
         // Denied every time: the last error.
         let r: io::Result<u32> = first_allowed(&[1, 2], |_| Err(denied()));
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_token_override_is_passed_on_in_the_environment_only() {
+        let args = ["background".into(), "--listen=1.2.3.4:7777".into()];
+        let token = |cmd: &Command| {
+            cmd.get_envs()
+                .find(|(name, _)| *name == "VILICUS_TOKEN")
+                .and_then(|(_, value)| value.map(|v| v.to_owned()))
+        };
+        let cmd = command_with_token(Path::new("v.exe"), &args, Some("secret123abc"));
+        assert_eq!(token(&cmd), Some("secret123abc".into()));
+        assert!(cmd.get_args().eq(args.iter()));
+        // None given: the background part reads helper.toml, whatever this process inherited.
+        let cmd = command_with_token(Path::new("v.exe"), &args, None);
+        assert_eq!(token(&cmd), None);
     }
 
     #[test]

@@ -93,10 +93,14 @@ jobs:
         with:
           path: packages
           merge-multiple: true
+      # Before the step that has the key: a build runs code of every dependency.
+      - name: Build the signing tool
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: cargo build --locked -p vilicus-release --release
       - name: Sign the release manifest
         shell: pwsh
         env:
-          RUSTUP_TOOLCHAIN: stable
           VILICUS_SIGNING_KEY: ${{ secrets.VILICUS_SIGNING_KEY }}
         run: |
           if (-not $env:VILICUS_SIGNING_KEY) { throw 'The VILICUS_SIGNING_KEY secret is not set (docs/signed-updates.md)' }
@@ -113,10 +117,10 @@ jobs:
           tar -xzf "packages/vilicus-$id-linux-x64.tar.gz" -C $linux.FullName
           if ($LASTEXITCODE) { throw 'tar failed' }
           $files += '--file', ('linux/x64={0}' -f (Join-Path $linux.FullName 'vilicus'))
-          cargo run -p vilicus-release --release --quiet -- sign --build $id --out vilicus-release.json @files
+          ./target/release/vilicus-release sign --build $id --out vilicus-release.json @files
           if ($LASTEXITCODE) { throw 'Signing failed' }
           # The key must be one this build's publisher-keys.txt trusts.
-          cargo run -p vilicus-release --release --quiet -- verify vilicus-release.json @files
+          ./target/release/vilicus-release verify vilicus-release.json @files
           if ($LASTEXITCODE) { throw 'The signed manifest does not verify against crates/release/publisher-keys.txt' }
           foreach ($platform in 'windows-x64', 'windows-arm64') {
             Compress-Archive -Path vilicus-release.json -DestinationPath "packages/vilicus-$id-$platform.zip" -Update

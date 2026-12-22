@@ -228,6 +228,12 @@ release build of the app takes ~1 min (ARM64 native).
   stamp `VILICUS-STAMP-v1|<id>|<0|1>|END` (helpers, apps and `build-release.ps1` scan other
   builds' files for it). In legacy peer transfers an `update_piece` at an unexpected offset
   ends the transfer with `broken` (apps abort with offset `u64::MAX`).
+- **Two starts of the new build:** between the old background part's end and the watcher's start
+  of the new one, a window can start the new build itself. The watcher's child then finds
+  `Local\VilicusHelper` held. While a watcher waits for `Up`, it stands by (`watch::stand_by`, at
+  most 25 s) until the other one is up with the same build (it holds `Local\VilicusUp-<build
+  id>`), raises `Up` again and exits 0. Such a build gets no trial: the watcher only follows its
+  own child. If the old part never ended, the rollback doesn't record the build as failed.
 - **Signed updates** ([signed updates](docs/signed-updates.md)):
   - Each Windows helper checks the latest stable GitHub Release at startup and every six hours.
     It verifies the manifest against `crates/release/publisher-keys.txt` before downloading the
@@ -243,7 +249,17 @@ release build of the app takes ~1 min (ARM64 native).
 - **The watcher runs from the last-good exe:** after an install the old exe is renamed to
   `vilicus-old-<time>.exe` and the watcher runs from that image (found through a handle held
   since start-up, not the file now at the exe's name: a rebuild may have replaced it). It never
-  ends a process by a bare id and waits for `Local\VilicusHelper` to be free first.
+  ends a process by a bare id and waits for `Local\VilicusHelper` to be free first. It starts
+  the new build, and the old one in a rollback, with the `--listen` and `--shell` the old
+  background part was given; its token override goes through the watcher's environment
+  (`VILICUS_TOKEN`), never a command line, log or file.
+- **The user's session ends during a trial:** that must not look like a failed build. The tray
+  window exits 0 on `WM_ENDSESSION` (older watchers take that for a Quit), the watcher asks to be
+  ended before the background part (`SetProcessShutdownParameters`), and a rollback stops at once
+  while `SM_SHUTTINGDOWN` is set. Not tried with a real sign-out or restart yet.
+- **A rollback replaces the exe in one step** (`watch::replace_exe`): Windows refuses to rename
+  over a running exe, but not once the file has a second hard link. So the logon entry always
+  finds an exe. Without hard links (FAT) it renames twice.
 - **Leftovers:** `vilicus-old-*`, `vilicus-failed-*` and `vilicus-update-*.tmp` next to the exe
   are removed by `update::clean_dir` at start-up, and `build-release.ps1` removes
   `vilicus-old-*` in `dist`, each only when nothing runs from the file any more.

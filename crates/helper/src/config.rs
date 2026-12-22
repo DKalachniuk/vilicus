@@ -95,45 +95,65 @@ pub enum Existing {
 /// Reads the token from `path`, or creates the file with a new random one (32 bytes, 64 hex
 /// characters). The flag is true if it was just created.
 ///
-/// The file is created only if it doesn't exist (`create_new`): when two processes start at
-/// once (the window and the background part it starts), one creates it and the other reads
-/// that token, so there is never a second one.
+/// The file appears complete, and only if there is none: when two processes start at once (the
+/// window and the background part it starts), one creates it and the other reads that token, so
+/// there is never a second one. A file left empty (older builds created it before writing, so a
+/// full disk or a crash could leave it so) gets a new token.
 pub fn load_or_create_token(path: &Path) -> io::Result<(String, bool)> {
     match fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => {
-            return read_when_written(path).map(|token| (token, false));
-        }
+        Ok(text) if text.trim().is_empty() => return fill_empty(path),
         Ok(text) => return token_in(path, &text).map(|token| (token, false)),
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         Err(_) => {}
     }
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
+    let dir = path.parent().unwrap_or(Path::new(""));
+    fs::create_dir_all(dir)?;
     let token = new_token()?;
-    match private_options().write(true).create_new(true).open(path) {
-        Ok(mut file) => {
-            file.write_all(format!("token = \"{token}\"\n").as_bytes())?;
-            Ok((token, true))
-        }
+    // Deleted again unless it takes the name; private to the user, like `private_options`.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(token_line(&token).as_bytes())?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok((token, true)),
         // Someone created it since we looked: theirs is the token.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            read_when_written(path).map(|token| (token, false))
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+            let text = fs::read_to_string(path)?;
+            if text.trim().is_empty() {
+                return fill_empty(path);
+            }
+            token_in(path, &text).map(|token| (token, false))
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.error),
     }
 }
 
-/// The token of a file another process has just created: it may still be empty for a moment.
-fn read_when_written(path: &Path) -> io::Result<String> {
+fn token_line(token: &str) -> String {
+    format!("token = \"{token}\"\n")
+}
+
+/// The token of an empty file: the one an older build that has just created it is about to
+/// write, else a new one (the flag is then true). Processes that find it empty at once take
+/// turns (a lock on a file beside it), so they agree on one token.
+fn fill_empty(path: &Path) -> io::Result<(String, bool)> {
     for _ in 0..100 {
         let text = fs::read_to_string(path)?;
         if !text.trim().is_empty() {
-            return token_in(path, &text);
+            return token_in(path, &text).map(|token| (token, false));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    token_in(path, &fs::read_to_string(path)?)
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    // Stays: deleting it would let two processes hold a lock each. Unlocked when closed.
+    let lock =
+        (private_options().write(true).create(true).truncate(false)).open(PathBuf::from(name))?;
+    lock.lock()?;
+    let text = fs::read_to_string(path)?;
+    if !text.trim().is_empty() {
+        return token_in(path, &text).map(|token| (token, false));
+    }
+    let token = new_token()?;
+    write_atomic(path, &token_line(&token))?;
+    Ok((token, true))
 }
 
 /// The token in `path`, only read (the file is never created, unlike
@@ -468,6 +488,56 @@ mod tests {
             let in_file = load_or_create_token(&p).unwrap().0;
             assert!(results.iter().all(|(t, _)| *t == in_file), "two tokens");
             assert_eq!(results.iter().filter(|(_, created)| *created).count(), 1);
+        }
+    }
+
+    #[test]
+    fn an_empty_file_gets_a_token() {
+        // What an older build left when its first write failed (a full disk, a crash).
+        for text in ["", "\r\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("helper.toml");
+            fs::write(&p, text).unwrap();
+            let start = std::sync::Barrier::new(8);
+            let results: Vec<(String, bool)> = std::thread::scope(|s| {
+                let threads: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            load_or_create_token(&p).unwrap()
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let (in_file, created) = load_or_create_token(&p).unwrap();
+            assert_eq!(in_file.len(), 64);
+            assert!(!created);
+            assert!(results.iter().all(|(t, _)| *t == in_file), "two tokens");
+            assert_eq!(results.iter().filter(|(_, created)| *created).count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_file_appears_with_its_token() {
+        // Never empty first: a write that fails, or a process that ends, leaves no file behind.
+        for _ in 0..200 {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("helper.toml");
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    load_or_create_token(&p).unwrap();
+                });
+                start.wait();
+                let text = loop {
+                    if let Ok(text) = fs::read_to_string(&p) {
+                        break text;
+                    }
+                };
+                assert!(token_in(&p, &text).is_ok(), "first seen as {text:?}");
+            });
         }
     }
 
