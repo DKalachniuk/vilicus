@@ -3,6 +3,9 @@
 // Keep the app at its installed origin. Only the API and terminal socket move.
 const gatewayClient = (() => {
   const home = location.origin;
+  // A signed request includes the challenge, signature and response.
+  const requestTimeout = 12000;
+  const backupDelay = 2000;
   const storage = "vilicus.gateways.v1";
   const maxAge = 24 * 60 * 60 * 1000;
   const verified = new Map();
@@ -109,14 +112,13 @@ const gatewayClient = (() => {
   async function enroll(code) {
     // Older browsers can still use their same-origin session cookie.
     const device = await phone(true).catch(() => null);
-    if (!device) return null;
-    const r = await fetch("/api/enroll", {
+    const r = await fetch(device ? "/api/enroll" : "/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code, key: device.publicKey }),
-      signal: AbortSignal.timeout(4000),
+      body: JSON.stringify({ code, key: device?.publicKey }),
+      signal: AbortSignal.timeout(requestTimeout),
     });
-    if (!r.ok) return r;
+    if (!device || !r.ok) return r;
     const db = await openDatabase();
     try {
       await new Promise((resolve, reject) => {
@@ -150,8 +152,12 @@ const gatewayClient = (() => {
     );
     return [device.publicKey, nonce, bytes64(signature)].join(".");
   }
-  async function request(origin, path, body) {
-    const signal = AbortSignal.timeout(3500);
+  async function request(
+    origin,
+    path,
+    body,
+    signal = AbortSignal.timeout(requestTimeout),
+  ) {
     const stored = await phone().catch(() => null);
     const device = stored?.enrolled && stored;
     if (!device && origin !== home) throw Error("Pair first");
@@ -173,8 +179,9 @@ const gatewayClient = (() => {
       });
     return r;
   }
-  async function fetchFleet(origin) {
-    return { origin, data: await (await request(origin, "/api/fleet")).json() };
+  async function fetchFleet(origin, signal) {
+    const response = await request(origin, "/api/fleet", undefined, signal);
+    return { origin, data: await response.json() };
   }
   const checks = new Map();
   function checkStandbys() {
@@ -247,23 +254,42 @@ const gatewayClient = (() => {
         "Phone ID · " + bytes64(hash).slice(0, 16);
     }
   }
-  async function discover() {
-    let found;
+  // Race only read-only session lists. A failed primary starts the backups
+  // immediately, a slow one keeps its chance to finish. Cancel losing reads.
+  async function findGateway() {
+    const others = candidates.filter(
+      (s) => s !== active && (s === home || !verified.has(s) || recent(s)),
+    );
+    if (!others.length) return fetchFleet(active);
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), requestTimeout);
+    let timer;
     try {
-      found = await fetchFleet(active);
-    } catch (first) {
-      const others = candidates.filter(
-        (s) => s !== active && (s === home || !verified.has(s) || recent(s)),
+      const first = fetchFleet(active, controller.signal);
+      const startBackups = new Promise((resolve) => {
+        timer = setTimeout(resolve, backupDelay);
+        first.catch(resolve);
+      });
+      return await Promise.any([
+        first,
+        ...others.map(async (origin) => {
+          await startBackups;
+          return fetchFleet(origin, controller.signal);
+        }),
+      ]);
+    } catch (error) {
+      const denied = error.errors.find(
+        (e) => e.origin === home && e.status === 401,
       );
-      try {
-        found = await Promise.any(others.map(fetchFleet));
-      } catch (more) {
-        const denied = [first, ...more.errors].find(
-          (e) => e.origin === home && e.status === 401,
-        );
-        throw denied || first;
-      }
+      throw denied || error.errors[0];
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(deadline);
+      controller.abort();
     }
+  }
+  async function discover() {
+    const found = await findGateway();
     const changed = active !== found.origin;
     active = found.origin;
     verified.set(active, Date.now());
@@ -290,7 +316,8 @@ const gatewayClient = (() => {
       path = "/api/session/" + encodeURIComponent(id);
     const auth = await phone().catch(() => null);
     const token =
-      auth?.enrolled && (await proof(origin, path, AbortSignal.timeout(3500)));
+      auth?.enrolled &&
+      (await proof(origin, path, AbortSignal.timeout(requestTimeout)));
     if (origin !== active) throw Error("Gateway changed");
     return new WebSocket(
       origin.replace(/^https:/, "wss:") + path,
@@ -300,7 +327,12 @@ const gatewayClient = (() => {
   return {
     enroll,
     reportAction: (action, duration_us, ok) =>
-      request(active, "/api/actions", JSON.stringify({ action, duration_us, ok })),
+      request(
+        active,
+        "/api/actions",
+        JSON.stringify({ action, duration_us, ok }),
+        AbortSignal.timeout(3500),
+      ),
     discover,
     connect,
     get origin() {
