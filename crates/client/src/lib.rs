@@ -76,6 +76,10 @@ pub struct MachineConfig {
     /// (with the key) when none of the addresses works.
     #[serde(skip)]
     pub relay: Option<RelayVia>,
+    /// This computer's own machine: its token goes only to this computer (a specific `listen`
+    /// address, such as the VPN's, may be another computer's while it isn't this one's).
+    #[serde(skip)]
+    pub this_computer: bool,
 }
 
 impl std::fmt::Debug for MachineConfig {
@@ -88,6 +92,7 @@ impl std::fmt::Debug for MachineConfig {
             .field("addresses", &self.addresses)
             .field("id", &self.id)
             .field("relay", &self.relay)
+            .field("this_computer", &self.this_computer)
             .finish()
     }
 }
@@ -906,6 +911,7 @@ mod tests {
                 address: "127.0.0.1:7777".into(),
                 token: RELAY_TOKEN.into(),
             }),
+            this_computer: false,
         }
     }
 
