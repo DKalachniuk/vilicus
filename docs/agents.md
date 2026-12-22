@@ -160,7 +160,8 @@ Keep recurring assignments in the controller's instructions field.
 
 For example, ask a worker to "Read the project description, start a child to review the failing
 tests, then read its findings." Each child gets its own worker identity. Child starts use the
-existing project start allowance and the provider's normal permission settings. The hierarchy
+existing project start allowance and the provider's normal permission settings. So do the sessions
+started by [schedules a worker creates or rewrites](controller-scheduler.md). The hierarchy
 governs Vilicus MCP calls. Shell commands still run with the session's configured OS permissions.
 
 A worker assigned to a [project automation](controller-scheduler.md#project-automations)

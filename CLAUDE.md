@@ -444,6 +444,10 @@ release build of the app takes ~1 min (ARM64 native).
     builds, which send only for that session.
   - **Workers and schedules:** worker sessions have the scheduler MCP tools for the root
     controller on their machine (default) and their own project's controller (`project`).
+    `vilicus mcp` keeps their children's normal permissions there too (`worker_permissions`):
+    a worker's new schedule never skips permissions, and it changes the prompt or target of one
+    that does only by turning skipping off in the same call. The helper can't tell a worker's
+    request from a controller's, so the rule is the MCP server's.
   - **`vilicus mcp`:** dispatched before everything else in `main.rs`; writes only JSON-RPC to
     stdout (logs go to stderr); reads `helper.toml` and never creates it; takes no per-user named
     object.

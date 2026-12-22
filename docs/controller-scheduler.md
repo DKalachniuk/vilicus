@@ -64,6 +64,11 @@ passes its project's name as `project`. For example, call `create_schedule` with
 then call `run_schedule` with the returned `id`. Use `update_schedule` with the ID and just the
 fields you want to change; an empty `cron` goes back to the interval.
 
+Schedules a controller creates skip permission prompts unless it passes `skip_permissions`
+`false`. A worker's never do, like the child sessions it starts: the schedules it creates have
+normal permissions. It can run, pause, retime and delete a schedule of yours that skips
+permissions, but changes its prompt or destination only if the same call turns skipping off.
+
 ## Project automations
 
 Right-click a saved project controller and choose **Automations…**. Update the desktop app

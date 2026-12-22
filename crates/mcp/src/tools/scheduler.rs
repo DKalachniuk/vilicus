@@ -1,5 +1,7 @@
 use serde_json::{Value, json};
-use vilicus_client::{PromptSchedule, ScheduleAction, SchedulePatch, ScheduleTarget, Uuid};
+use vilicus_client::{
+    ControllerSettings, PromptSchedule, ScheduleAction, SchedulePatch, ScheduleTarget, Uuid,
+};
 
 use super::{
     ToolResult, done, in_project, key, machines, offline, required_text, string, text_arg, tool,
@@ -45,9 +47,17 @@ pub(super) fn tools(role: &Role) -> Vec<Value> {
     ]});
     let mut update = fields.clone();
     update["id"] = by_id["id"].clone();
-    // Only creating defaults to skipping: a client that fills in defaults must not reset an
-    // existing schedule's choice on every update.
-    fields["skip_permissions"]["default"] = json!(true);
+    // Only creating has a default: a client that fills in defaults must not reset an existing
+    // schedule's choice on every update.
+    fields["skip_permissions"]["default"] = json!(*role != Role::Worker);
+    if *role == Role::Worker {
+        fields["skip_permissions"]["description"] = json!(
+            "Always false for a worker: the sessions your schedules start have normal permissions."
+        );
+        update["skip_permissions"]["description"] = json!(
+            "You can only turn this off: the sessions your schedules start have normal permissions. To change the prompt or target of a schedule that skips permissions, pass false in the same call."
+        );
+    }
     vec![
         tool(
             "list_schedules",
@@ -164,6 +174,15 @@ pub(super) async fn call(
             let supported = client
                 .lock(m)
                 .supports(vilicus_client::FEATURE_SCHEDULE_PERMISSIONS);
+            if server.role == Role::Worker {
+                worker_permissions(
+                    &mut patch,
+                    (name != "create_schedule").then_some(id),
+                    &controller.settings,
+                    supported,
+                    &all[m].name,
+                )?;
+            }
             patch.skip_permissions = permissions(
                 patch.skip_permissions,
                 name == "create_schedule",
@@ -230,6 +249,61 @@ pub(super) async fn call(
     Ok(ToolResult::json(&json!({"id":id})))
 }
 
+/// Holds a worker's `patch` of the schedule `id` (`None`: a new one) of the controller `settings`
+/// to normal permissions, as its child sessions are: what it creates never skips them, and
+/// neither does a schedule whose prompt or target it changes. The user's schedules can still be
+/// paused or retimed as they are.
+fn worker_permissions(
+    patch: &mut SchedulePatch,
+    id: Option<Uuid>,
+    settings: &ControllerSettings,
+    supported: bool,
+    machine: &str,
+) -> Result<(), String> {
+    let refused = "A worker's schedules start sessions with normal permissions";
+    let Some(id) = id else {
+        if patch.skip_permissions == Some(true) {
+            return Err(refused.into());
+        }
+        if !supported {
+            return Err(format!(
+                "Update the helper on {machine} to create schedules"
+            ));
+        }
+        patch.skip_permissions = Some(false);
+        return Ok(());
+    };
+    let current = (settings.schedules.iter().flatten())
+        .find(|s| s.id == id)
+        .ok_or("No such schedule on this controller; check list_schedules and try again")?;
+    let skips = |s: &PromptSchedule| {
+        s.skips_permissions(settings.provider, settings.codex_skip_permissions)
+    };
+    if patch.skip_permissions == Some(true) {
+        if !skips(current) {
+            return Err(refused.into());
+        }
+        // It does already: no change.
+        patch.skip_permissions = None;
+    }
+    let mut changed = current.clone();
+    patch.clone().apply(&mut changed);
+    if (&changed.prompt, &changed.target) == (&current.prompt, &current.target) {
+        return Ok(());
+    }
+    if skips(&changed) {
+        return Err(
+            "This schedule skips permissions: pass skip_permissions false to change its prompt or target"
+                .into(),
+        );
+    }
+    // Also if it was turned on since this view of it.
+    if supported {
+        patch.skip_permissions = Some(false);
+    }
+    Ok(())
+}
+
 /// The `skip_permissions` to send for the value the caller `given` (`create`: a new
 /// schedule, which skips unless told otherwise). A helper that doesn't know the choice
 /// (`supported` false) gets none, and a caller who set one is told to update it.
@@ -265,6 +339,18 @@ mod tests {
         assert!(field("update_schedule").get("default").is_none());
         assert_eq!(field("create_schedule")["type"], "boolean");
         assert_eq!(field("create_schedule")["default"], true);
+    }
+
+    #[test]
+    fn a_worker_is_told_its_schedules_keep_normal_permissions() {
+        let tools = tools(&Role::Worker);
+        for (name, default) in [("create_schedule", Some(false)), ("update_schedule", None)] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let field = &tool["inputSchema"]["properties"]["skip_permissions"];
+            assert_eq!(field.get("default").and_then(Value::as_bool), default);
+            let told = field["description"].as_str().unwrap();
+            assert!(told.contains("normal permissions"), "{told}");
+        }
     }
 
     #[test]
