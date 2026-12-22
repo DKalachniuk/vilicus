@@ -95,20 +95,30 @@ impl Follow {
     }
 }
 
-/// Copies the old address's pairing state to the new one so the pairing code, the enrolled
-/// phones and failover through other gateways keep working. A card the new address already
-/// has is kept: phones bookmarked at that address paired with it. The card goes last, so a
-/// copy cut short is redone next time.
+/// Moves the old address's pairing state to the new one so the pairing code, the enrolled
+/// phones and failover through other gateways keep working. A card of its own that the new
+/// address already has is kept: phones bookmarked at that address paired with it. The card is
+/// copied last, so a move cut short is redone next time. Nothing stays behind at the old
+/// address: should it come back, a card left there would undo a reset made since.
 pub fn carry_over(state: &Path, old: SocketAddr, new: SocketAddr) -> Result<()> {
     let new_card = state.join(crate::card_name(new));
     let old_card = state.join(crate::card_name(old));
-    if new_card.exists() || !old_card.exists() {
+    let code = |card: &Path| {
+        let html = fs::read_to_string(card).ok()?;
+        crate::pairing::card_code(&html).map(str::to_owned)
+    };
+    // The same code on both is an earlier copy, not a card of its own.
+    let own_card =
+        new_card.exists() && (code(&new_card).is_none() || code(&new_card) != code(&old_card));
+    if own_card || !old_card.exists() {
         return Ok(());
     }
-    for (from, to) in crate::roaming::Roaming::files(state, old)
-        .into_iter()
+    let old_files = crate::roaming::Roaming::files(state, old);
+    for (from, to) in old_files
+        .iter()
+        .cloned()
         .zip(crate::roaming::Roaming::files(state, new))
-        .chain([(old_card, new_card)])
+        .chain([(old_card.clone(), new_card)])
     {
         match fs::read(&from) {
             Ok(bytes) => {
@@ -120,6 +130,15 @@ pub fn carry_over(state: &Path, old: SocketAddr, new: SocketAddr) -> Result<()> 
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("Reading {}", from.display())),
+        }
+    }
+    // The card first: without it the rest grants nothing.
+    for file in [old_card].into_iter().chain(old_files) {
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("Removing {}", file.display()));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -226,5 +245,50 @@ mod tests {
                 .join(crate::card_name("192.168.1.37:7780".parse().unwrap()))
                 .exists()
         );
+    }
+
+    #[test]
+    fn a_phone_reset_at_the_new_address_lasts_when_the_old_one_comes_back() {
+        use crate::{card_name, pairing::load_or_create_card, roaming::Roaming};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let a: SocketAddr = "192.168.1.20:7780".parse().unwrap();
+        let b: SocketAddr = "192.168.1.21:7780".parse().unwrap();
+        let card = |at: SocketAddr| {
+            let origin = crate::origin::Origins {
+                direct: crate::origin::direct(at),
+                named: None,
+            };
+            load_or_create_card(&state.join(card_name(at)), &origin, "fingerprint").unwrap()
+        };
+        let load = |at, code: &str| Roaming::load(state, state, at, code, None).unwrap();
+        let phone = |n: u8| {
+            base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                [&[4u8][..], &[n; 64]].concat(),
+            )
+        };
+        let paired = |at: SocketAddr, code: &str, key: &str| {
+            load(at, code).paired(&format!("https://{at}"), key)
+        };
+
+        let original = card(a);
+        load(a, &original).enroll(&phone(1)).unwrap();
+        carry_over(state, a, b).unwrap();
+        assert_eq!(card(b), original);
+        load(b, &original).enroll(&phone(2)).unwrap();
+        // Back to the first address: a phone paired in between stays paired.
+        carry_over(state, b, a).unwrap();
+        assert_eq!(card(a), original);
+        assert!(paired(a, &original, &phone(1)) && paired(a, &original, &phone(2)));
+
+        carry_over(state, a, b).unwrap();
+        // The documented reset of all phones.
+        fs::remove_file(state.join(card_name(b))).unwrap();
+        let fresh = card(b);
+        assert_ne!(fresh, original);
+        carry_over(state, b, a).unwrap();
+        assert_eq!(card(a), fresh);
+        assert!(!paired(a, &fresh, &phone(1)));
     }
 }
