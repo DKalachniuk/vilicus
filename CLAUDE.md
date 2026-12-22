@@ -389,6 +389,9 @@ release build of the app takes ~1 min (ARM64 native).
     close is traced as the `supervisor_auto_close` diagnostic stage.
   - **Compaction** fires a SessionStart with source `compact`, also in the middle of a turn: a
     working or waiting session stays that way, unless its turn is a typed `/compact`.
+  - **A turn Claude Code starts itself** (a `<task-notification>`, a scheduled task) leaves the
+    composer alone: a message pasted there keeps waiting for its Enter until the session is
+    idle again, and a draft left to the user stays held.
   - **Esc fires no Stop:** the session would stay `working`; Claude's `idle_prompt` Notification
     recovers it.
   - **Pause:** never a second Esc into a session within 2 s of its last one, nor while it
