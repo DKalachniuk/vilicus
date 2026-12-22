@@ -733,9 +733,10 @@ impl Record {
                 }
                 _ => {}
             },
-            // `/clear`: the SessionStart that follows revives the record, so the queue and the
-            // message in flight are kept for it (should Claude really end, `end` fails them).
-            HookEvent::SessionEnd { reason } if reason == "clear" => {
+            // `/clear`, and `/resume` switching to another conversation: the SessionStart that
+            // follows revives the record, so the queue and the message in flight are kept for
+            // it (should Claude really end, `end` fails them).
+            HookEvent::SessionEnd { reason } if matches!(reason.as_str(), "clear" | "resume") => {
                 changed = self.set_state(ClaudeState::Ended, &mut fx);
                 self.stuck = false;
                 if changed {
@@ -3315,6 +3316,34 @@ mod tests {
         );
         assert!(r.queue.is_empty() && r.delivering.is_none());
         assert!(r.end(NOW + 5).is_empty());
+    }
+
+    #[test]
+    fn switching_the_conversation_with_resume_keeps_what_waits() {
+        let cfg = typing();
+        let mut r = idle();
+        r.queue = vec![queued(1, "Acme"), queued(2, "Acme")];
+        r.step(LATER, &cfg, false, true);
+        let resume = HookEvent::SessionEnd {
+            reason: "resume".into(),
+        };
+        let fx = r.apply(frame(2), &resume, LATER + 1);
+        assert_eq!(fx, [Effect::Changed, Effect::Ended]);
+        assert_eq!((r.queue.len(), r.delivering.is_some()), (1, true));
+        let started = HookEvent::SessionStart {
+            claude_session: "earlier".into(),
+            transcript: "C:/earlier.jsonl".into(),
+            source: "resume".into(),
+        };
+        r.apply(frame(3), &started, LATER + 2);
+        assert_eq!(
+            (r.state, r.claude_session.as_str()),
+            (ClaudeState::Idle, "earlier")
+        );
+        assert_eq!(
+            r.step(LATER + 1_000, &cfg, false, true).0,
+            Some(Write::Enter)
+        );
     }
 
     #[test]

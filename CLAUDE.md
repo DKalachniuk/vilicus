@@ -395,8 +395,8 @@ release build of the app takes ~1 min (ARM64 native).
     hasn't left `Working` since (a quick second Esc opens Claude Code's rewind selector, also
     across a quick Pause, Resume and Pause). While paused, a non-user paste keeps its Enter
     until Resume, and nothing else is pasted behind it.
-  - **`/clear`** (SessionEnd `clear`, then SessionStart in the same `claude`) ends the record
-    but keeps its queue and the message in flight (whose Enter waits) for the SessionStart; a
+  - **`/clear` and `/resume`** (SessionEnd `clear` or `resume`, then SessionStart in the same `claude`) end the record
+    but keep its queue and the message in flight (whose Enter waits) for the SessionStart; a
     real end (the process watch, the console's exit) fails them.
   - **Turns answers** keep each session's newest 50 turns and 2 MiB in all, the newest kept
     (`claude::cap_answer`); `vilicus mcp`'s `read_session` asks for the last 7 days unless the
