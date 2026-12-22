@@ -593,3 +593,26 @@ async fn a_relayed_connection_with_the_old_key_ends_on_a_reset() {
         "the relayed connection with the old key stays open"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relayed_connection_ends_when_its_links_task_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = network(dir.path(), &["home", "laptop"]);
+    let (h_id, l_id) = (files[0].1, files[1].1);
+    let ((lh, ah), (ll, al)) = (listener().await, listener().await);
+    // Home starts the link, so it runs inside home's attempt loop for the laptop.
+    knows(&files[0].0, "home", l_id, "laptop", &[&al]);
+    knows(&files[1].0, "laptop", h_id, "home", &[&dead()]);
+    let mut h = start("home", &files[0].0, lh, &[&ah]).await;
+    let _l = start("laptop", &files[1].0, ll, &[&al]).await;
+    h.link();
+    eventually("H linked to L", WAIT, || h.online().contains(&l_id)).await;
+    let key = hub_key(&h.hub);
+    let mut ws = connect_relayed(sock(&h.addr), l_id, &key, &[]).await;
+    // The loop is aborted with the link in it, as when a member is gone from the list.
+    h.links.take().unwrap().abort();
+    assert!(
+        ws.ends_within(Duration::from_secs(5)).await,
+        "the relayed connection outlived its link"
+    );
+}

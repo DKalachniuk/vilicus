@@ -65,6 +65,8 @@ pub fn encode_key(key: Key, m: Mods, app_cursor: bool) -> Vec<u8> {
         Key::Backspace => {
             if m.ctrl {
                 vec![0x17]
+            } else if m.alt {
+                b"\x1b\x7f".to_vec()
             } else {
                 vec![0x7f]
             }
@@ -80,7 +82,15 @@ pub fn encode_key(key: Key, m: Mods, app_cursor: bool) -> Vec<u8> {
         Key::Delete => tilde(3),
         Key::PageUp => tilde(5),
         Key::PageDown => tilde(6),
-        Key::F(n @ 1..=4) => format!("\x1bO{}", (b'P' + n - 1) as char).into_bytes(),
+        // Unmodified always `ESC O P`; else as the arrows (`ESC [ 1 ; modifier P`).
+        Key::F(n @ 1..=4) => {
+            let c = (b'P' + n - 1) as char;
+            if modifier > 1 {
+                csi_letter(c)
+            } else {
+                format!("\x1bO{c}").into_bytes()
+            }
+        }
         Key::F(n) => {
             let code = match n {
                 5 => 15,
@@ -97,7 +107,7 @@ pub fn encode_key(key: Key, m: Mods, app_cursor: bool) -> Vec<u8> {
     }
 }
 
-/// Ctrl+letter -> control byte (Ctrl+C = 0x03).
+/// Ctrl+letter (or `[`, `/`, ...) -> control byte (Ctrl+C = 0x03).
 pub fn encode_ctrl(c: char) -> Option<u8> {
     match c.to_ascii_lowercase() {
         c @ 'a'..='z' => Some(c as u8 & 0x1f),
@@ -105,6 +115,8 @@ pub fn encode_ctrl(c: char) -> Option<u8> {
         '[' => Some(0x1b),
         '\\' => Some(0x1c),
         ']' => Some(0x1d),
+        '^' => Some(0x1e),
+        '_' | '/' => Some(0x1f),
         _ => None,
     }
 }
@@ -168,6 +180,29 @@ mod tests {
         assert_eq!(encode_key(Key::Backspace, Mods::default(), false), b"\x7f");
         assert_eq!(encode_key(Key::Delete, Mods::default(), false), b"\x1b[3~");
         assert_eq!(encode_key(Key::F(5), Mods::default(), false), b"\x1b[15~");
+    }
+
+    #[test]
+    fn modifiers_reach_backspace_and_the_first_function_keys() {
+        let alt = Mods {
+            alt: true,
+            ..Default::default()
+        };
+        let shift = Mods {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(encode_key(Key::Backspace, alt, false), b"\x1b\x7f");
+        assert_eq!(encode_key(Key::F(1), Mods::default(), false), b"\x1bOP");
+        assert_eq!(encode_key(Key::F(1), shift, false), b"\x1b[1;2P");
+        assert_eq!(encode_key(Key::F(4), alt, true), b"\x1b[1;3S");
+    }
+
+    #[test]
+    fn ctrl_punctuation() {
+        assert_eq!(encode_ctrl('/'), Some(0x1f));
+        assert_eq!(encode_ctrl('_'), Some(0x1f));
+        assert_eq!(encode_ctrl('^'), Some(0x1e));
     }
 
     #[test]

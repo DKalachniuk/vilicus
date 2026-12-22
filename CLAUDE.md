@@ -228,6 +228,12 @@ release build of the app takes ~1 min (ARM64 native).
   stamp `VILICUS-STAMP-v1|<id>|<0|1>|END` (helpers, apps and `build-release.ps1` scan other
   builds' files for it). In legacy peer transfers an `update_piece` at an unexpected offset
   ends the transfer with `broken` (apps abort with offset `u64::MAX`).
+- **Two starts of the new build:** between the old background part's end and the watcher's start
+  of the new one, a window can start the new build itself. The watcher's child then finds
+  `Local\VilicusHelper` held. While a watcher waits for `Up`, it stands by (`watch::stand_by`, at
+  most 25 s) until the other one is up with the same build (it holds `Local\VilicusUp-<build
+  id>`), raises `Up` again and exits 0. Such a build gets no trial: the watcher only follows its
+  own child. If the old part never ended, the rollback doesn't record the build as failed.
 - **Signed updates** ([signed updates](docs/signed-updates.md)):
   - Each Windows helper checks the latest stable GitHub Release at startup and every six hours.
     It verifies the manifest against `crates/release/publisher-keys.txt` before downloading the
@@ -243,7 +249,17 @@ release build of the app takes ~1 min (ARM64 native).
 - **The watcher runs from the last-good exe:** after an install the old exe is renamed to
   `vilicus-old-<time>.exe` and the watcher runs from that image (found through a handle held
   since start-up, not the file now at the exe's name: a rebuild may have replaced it). It never
-  ends a process by a bare id and waits for `Local\VilicusHelper` to be free first.
+  ends a process by a bare id and waits for `Local\VilicusHelper` to be free first. It starts
+  the new build, and the old one in a rollback, with the `--listen` and `--shell` the old
+  background part was given; its token override goes through the watcher's environment
+  (`VILICUS_TOKEN`), never a command line, log or file.
+- **The user's session ends during a trial:** that must not look like a failed build. The tray
+  window exits 0 on `WM_ENDSESSION` (older watchers take that for a Quit), the watcher asks to be
+  ended before the background part (`SetProcessShutdownParameters`), and a rollback stops at once
+  while `SM_SHUTTINGDOWN` is set. Not tried with a real sign-out or restart yet.
+- **A rollback replaces the exe in one step** (`watch::replace_exe`): Windows refuses to rename
+  over a running exe, but not once the file has a second hard link. So the logon entry always
+  finds an exe. Without hard links (FAT) it renames twice.
 - **Leftovers:** `vilicus-old-*`, `vilicus-failed-*` and `vilicus-update-*.tmp` next to the exe
   are removed by `update::clean_dir` at start-up, and `build-release.ps1` removes
   `vilicus-old-*` in `dist`, each only when nothing runs from the file any more.
@@ -273,6 +289,10 @@ release build of the app takes ~1 min (ARM64 native).
   LogonChoice /t REG_DWORD /d 1 /f`) or accept it and clean up afterwards.
 - **egui text-field focus leak:** Enter/Esc typed in a sidebar text field must not reach the
   session: the pane takes keys only when it had focus in the previous frame (`terminal.rs`).
+- **Menus, popups and dialogs:** while one is open, or was when the frame began (the key or click
+  that closes it), the pane sends nothing (`terminal::before_frame`, `covered`). egui's popups read
+  Esc without consuming it, and the pane takes the free focus back at once, so focus alone
+  doesn't show it.
 - **Links and selection:** vt100 0.18 ignores OSC 8 hyperlinks, so only links visible as text
   (`http://`/`https://`) are found. vt100 raises the scroll offset when output arrives while
   scrolled back; the selection clears only on the pane's own scroll changes, not on that.
@@ -282,8 +302,9 @@ release build of the app takes ~1 min (ARM64 native).
   `logic()`), else drops it. Reads (`?`) are never answered. Claude Code (2.1.x, Windows, no
   `SSH_CONNECTION`) copies a mouse selection with `powershell … Set-Clipboard` on the session's
   computer (2 s timeout, result unchecked) and OSC 52, and says "copied" either way.
-- **Several windows, one session:** the window that last typed sets the session's size; the
-  others show "Fit to my window".
+- **Several windows, one session:** the window that last typed or clicked sets the session's
+  size; the others show "Fit to my window". Mouse motion reported to the program never does
+  (`TermOutput::takes_size`).
 - **Title bar theme:** egui's `set_theme` also forces the native title bar to that theme
   (`Options::sync_window_theme`, on by default); in Windows light mode a forced-dark frame
   draws white-on-white. `install_style` turns the sync off so the frame follows Windows.
@@ -305,6 +326,11 @@ release build of the app takes ~1 min (ARM64 native).
     (`Hub::network_broken` says why) but counts as a former member, never overwrites the file,
     and says so in the tray (tooltip, a notification at start) and to this computer's windows
     (an `error` without a request right after `auth_ok`, shown as the machine's error).
+  - **Connections logging in are capped** (`server::Logins`): 256 from this computer, and apart
+    from those 128 from other computers, 32 per address; one more is closed at once. A place is
+    given back when the login is over. Before a login a 14-byte frame header makes tungstenite
+    reserve up to the 4 MiB message limit, which can't be smaller until then: tokio-tungstenite
+    fixes it when the connection is accepted, and a logged-in client's paste needs it.
   - **The key goes only to this computer's window:** `NetworkInfo.key` is pushed only to a plain
     token connection from this computer that announced `network`; never to a secure or relayed
     connection, never to logs, `Debug` or the UI.
@@ -328,7 +354,9 @@ release build of the app takes ~1 min (ARM64 native).
   - **Joins:** only the joining machine asks; it completes only when a member pressed Approve and
     the joining window pressed Codes match (either order, 120 s). 1 request per joining machine,
     3 per network; a member takes at most 10 join-mode connections per rolling 120 s (any
-    outcome). A machine still listed may re-join when it has no live link here.
+    outcome). A machine still listed may re-join when it has no live link here. Both sides save
+    first: the asking machine joins only once `network.toml` holds the network, and a member
+    writes `was_member` before the key goes out (undone if the machine never takes it).
   - **Identity check and overlapping private addresses:** the same 192.168.x.x address can reach
     different members at home and at the office. Every try (links and windows) checks the machine
     id on the far end's `Hello` / `auth_ok`; a different id means "not this address", it is never
@@ -387,14 +415,19 @@ release build of the app takes ~1 min (ARM64 native).
     A Stop without the field keeps it (builds without it, or an unreachable task
     registry), so such builds close as before if no snapshot ever listed work. The supervisor's
     close is traced as the `supervisor_auto_close` diagnostic stage.
+  - **Compaction** fires a SessionStart with source `compact`, also in the middle of a turn: a
+    working or waiting session stays that way, unless its turn is a typed `/compact`.
+  - **A turn Claude Code starts itself** (a `<task-notification>`, a scheduled task) leaves the
+    composer alone: a message pasted there keeps waiting for its Enter until the session is
+    idle again, and a draft left to the user stays held.
   - **Esc fires no Stop:** the session would stay `working`; Claude's `idle_prompt` Notification
     recovers it.
   - **Pause:** never a second Esc into a session within 2 s of its last one, nor while it
     hasn't left `Working` since (a quick second Esc opens Claude Code's rewind selector, also
     across a quick Pause, Resume and Pause). While paused, a non-user paste keeps its Enter
     until Resume, and nothing else is pasted behind it.
-  - **`/clear`** (SessionEnd `clear`, then SessionStart in the same `claude`) ends the record
-    but keeps its queue and the message in flight (whose Enter waits) for the SessionStart; a
+  - **`/clear` and `/resume`** (SessionEnd `clear` or `resume`, then SessionStart in the same `claude`) end the record
+    but keep its queue and the message in flight (whose Enter waits) for the SessionStart; a
     real end (the process watch, the console's exit) fails them.
   - **Turns answers** keep each session's newest 50 turns and 2 MiB in all, the newest kept
     (`claude::cap_answer`); `vilicus mcp`'s `read_session` asks for the last 7 days unless the
@@ -414,9 +447,19 @@ release build of the app takes ~1 min (ARM64 native).
     ignores the claim and keeps running it; a machine starting up runs its controllers until
     its links bring the claim.
   - **Renaming a project** whose controller is on here is refused (`Turn its controller off
-    first`): its settings, claim and session are kept by name.
+    first`), but for a change of case: its claim and session go by the name's key. Off, its row in
+    `controllers.toml` moves with it (`Controllers::rename`, run from `Projects::store_with` just
+    before `projects.toml` is written, and undone if that fails). A row already under the new
+    name takes the old one. Claims aren't touched: an off setting claims nothing.
   - **Folder trust:** `--dangerously-skip-permissions` does not skip Claude Code's folder-trust
     question; a session sits at it and shows as stuck at start (60 s).
+  - **Senders' tags in messages:** an agent trusts a message by its tag, so no other text may
+    look like one. `check_name` drops control and bidi control characters and line separators
+    from project and task names; names stored before that are looked up as they are
+    (`projects::known_name`) and still load. `Hub::queue` and a first prompt pass everything but
+    the user's own text through `MessageFrom::quote_tags`, which puts `> ` before a later line
+    that reads as a sender's tag. `vilicus mcp`'s reports are one line each (`one_line`): names
+    also come from older helpers.
   - **Reserved task names:** `Controller` and `Root controller` (`projects::check_task_name`);
     only the controllers' own spawns may use them.
   - **Cron schedules:** `PromptSchedule.cron` (parser in `vilicus_protocol::cron`, matched against
@@ -425,8 +468,19 @@ release build of the app takes ~1 min (ARM64 native).
     cron to them (`sets_cron`), and MCP stores 1440 minutes as the fallback. Windows that didn't
     announce `cron_schedules` drop the field when saving a whole list: `server::keep_cron` puts
     the stored expression back. A patch's empty `cron` clears it.
+  - **Cron and daylight saving** (`scheduler::next_cron`): an expression that names every hour
+    follows real time; any other goes by the local time (a skipped time is due right after the
+    gap, a repeated one the first time only).
+  - **Worker repeats** (`set_task_repeat`) belong to the project's controller, not to the session
+    that set them: `Record::repeat_if_due` sends one for whichever session runs the project's
+    controller here now, and nothing while none does. `TaskRepeat.controller` is kept for older
+    builds, which send only for that session.
   - **Workers and schedules:** worker sessions have the scheduler MCP tools for the root
     controller on their machine (default) and their own project's controller (`project`).
+    `vilicus mcp` keeps their children's normal permissions there too (`worker_permissions`):
+    a worker's new schedule never skips permissions, and it changes the prompt or target of one
+    that does only by turning skipping off in the same call. The helper can't tell a worker's
+    request from a controller's, so the rule is the MCP server's.
   - **`vilicus mcp`:** dispatched before everything else in `main.rs`; writes only JSON-RPC to
     stdout (logs go to stderr); reads `helper.toml` and never creates it; takes no per-user named
     object.

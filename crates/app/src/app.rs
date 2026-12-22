@@ -474,6 +474,7 @@ impl App {
         }
         self.performance.client_reset();
         self.downloads.client_reset();
+        self.feed.client_reset();
         self.restore = self.selection_to_save();
         self.saved_forms = self.forms_to_save();
         self.client = None;
@@ -1006,6 +1007,14 @@ fn keyboard_focus(hwnd: std::num::NonZeroIsize, input: &egui::RawInput) -> bool 
     }
 }
 
+/// Whether Insert is down, as of the last message this thread handled.
+#[cfg(windows)]
+fn insert_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_INSERT};
+    // SAFETY: takes no pointers.
+    unsafe { GetKeyState(i32::from(VK_INSERT)) < 0 }
+}
+
 /// Keep egui's keyboard gate and the viewport used for auto-fit in agreement.
 fn sync_window_focus(input: &mut egui::RawInput, native: Option<bool>) {
     if let Some(focused) = native.or(input.viewport().focused) {
@@ -1083,6 +1092,9 @@ impl eframe::App for App {
         #[cfg(not(windows))]
         let native = None;
         sync_window_focus(input, native);
+        #[cfg(windows)]
+        terminal::mark_insert_copies(&mut input.events, insert_down());
+        terminal::before_frame(ctx);
         if ctx.memory(|m| m.top_modal_layer().is_none())
             && let Some(target) = self.history.keyboard(input, self.selected)
         {
@@ -1638,14 +1650,15 @@ impl App {
         if let (Some((m, id)), Some(sel), Some(term), Some(client)) =
             (self.selected, &selection, term, &self.client)
         {
-            // Nothing reaches the session while a dialog is open.
+            // Nothing reaches the session while a dialog, menu or popup is open.
             let typing = recovery.is_none()
                 && self.onboarding.is_none()
                 && sel.accepts_input()
                 && self.confirm_close.is_none()
                 && !self.projects.is_open()
                 && !self.performance.open
-                && !settings_open;
+                && !settings_open
+                && !terminal::covered(ui.ctx());
             if let Some(path) = term.open_file
                 && let Some(info) = &sel.info
             {
@@ -1659,11 +1672,13 @@ impl App {
                 self.downloads.start(client, m, &sel.machine, target);
             }
             let mut input = if typing { term.input } else { Vec::new() };
+            let mut takes_size = term.takes_size;
             let _timing = header_action.as_ref().map(|a| ui_action(a.log_name()));
             match header_action {
                 Some(HeaderAction::Send(bytes)) => {
                     if typing {
                         input.extend(bytes);
+                        takes_size = true;
                         if let Some(screen) = client.lock(m).screens.get_mut(&id) {
                             screen.set_scroll(0);
                         }
@@ -1683,7 +1698,11 @@ impl App {
                 let _timing = ui_action("terminal.input");
                 frame.input_batches = 1;
                 frame.input_bytes = input.len() as u64;
-                client.input(m, id, input, term.pane);
+                if takes_size {
+                    client.input(m, id, input, term.pane);
+                } else {
+                    client.input_without_resize(m, id, input);
+                }
             }
             if term.fit && !sel.offline {
                 let _timing = ui_action("terminal.fit");

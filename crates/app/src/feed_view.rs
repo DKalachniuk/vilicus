@@ -43,6 +43,12 @@ impl FeedView {
         self.pending.push((machine, request, id));
     }
 
+    /// The client is gone, and with it the answers to the replies sent: they can be sent again.
+    pub fn client_reset(&mut self) {
+        self.pending.clear();
+        self.sending.clear();
+    }
+
     /// Takes machine `m`'s answers to the replies out of its `outcomes`: `Done` clears the
     /// text; a failure keeps it and shows the message under the field.
     pub fn take_answers(&mut self, m: usize, outcomes: &mut HashMap<RequestId, Outcome>) {
@@ -163,13 +169,15 @@ pub fn show(
         }
     }
     rows.sort_by(|a, b| b.e.at.cmp(&a.e.at).then(a.e.id.cmp(&b.e.id)));
-    // A reply or an opened summary outlives only its entry.
+    // A reply or an opened summary outlives only its entry. No entry is listed while a new client
+    // connects, so typed text goes only once its entry is closed.
     let open_ids: HashSet<Uuid> = rows
         .iter()
         .filter(|r| is_open(r.e))
         .map(|r| r.e.id)
         .collect();
-    view.replies.retain(|id, _| open_ids.contains(id));
+    view.replies
+        .retain(|id, _| open_ids.contains(id) || !at.contains_key(id));
     view.errors.retain(|id, _| open_ids.contains(id));
     view.sending.retain(|id| open_ids.contains(id));
     if view
@@ -801,6 +809,30 @@ mod tests {
             .to_string()
             .repeat(8);
         assert!(find_text(&shapes, &masked).is_some());
+    }
+
+    #[test]
+    fn a_new_client_keeps_the_reply_text_and_lets_it_be_sent_again() {
+        let ctx = egui::Context::default();
+        let entries = [entry(7, Some("Acme"), FeedKind::NeedsYou, "Deploy?", NOW)];
+        let feeds = [(0, "Studio".to_owned(), entries.as_slice())];
+        let mut view = FeedView::default();
+        typed_yes(&ctx, &mut view, &feeds);
+        assert_eq!(click_text(&ctx, &mut view, &feeds, "Send").len(), 1);
+        view.track(0, 5, entries[0].id);
+
+        view.client_reset();
+        // Request 5 of the new client is something else: its answer is not this reply's.
+        let mut outcomes = HashMap::from([(5, Outcome::Done)]);
+        view.take_answers(0, &mut outcomes);
+        assert_eq!(outcomes.len(), 1);
+        // Until the new client is connected no entry is listed.
+        frames(&ctx, &mut view, &[], vec![vec![]]);
+        let actions = click_text(&ctx, &mut view, &feeds, "Send");
+        assert!(
+            matches!(actions.as_slice(), [FeedAction::Reply { text, .. }] if text == "yes"),
+            "{actions:?}"
+        );
     }
 
     #[test]

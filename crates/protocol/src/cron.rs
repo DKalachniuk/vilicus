@@ -85,6 +85,11 @@ impl Cron {
         self.hours & (1 << hour) != 0
     }
 
+    /// Whether it names every hour of the day.
+    pub fn every_hour(&self) -> bool {
+        self.hours == (1 << 24) - 1
+    }
+
     pub fn minute_matches(&self, minute: u8) -> bool {
         self.minutes & (1 << minute) != 0
     }

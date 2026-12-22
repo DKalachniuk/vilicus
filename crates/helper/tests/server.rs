@@ -313,6 +313,46 @@ async fn disconnect_all_closes_connections() {
     assert!(ends_within(&mut pending, Duration::from_secs(2)).await);
 }
 
+/// Whether the far end closes `idle` within `wait` (it sends nothing before that).
+async fn closed_within(idle: &mut tokio::net::TcpStream, wait: Duration) -> bool {
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(wait, idle.read(&mut [0; 1]))
+        .await
+        .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connections_that_do_not_log_in_are_capped_and_a_login_frees_its_place() {
+    use tokio::net::TcpStream;
+    // This computer's allowance (`LOCAL_LOGINS`).
+    const PLACES: usize = 256;
+    let (addr, _hub) = start(TOKEN).await;
+    let mut idle = Vec::new();
+    for _ in 1..PLACES {
+        idle.push(TcpStream::connect(addr).await.unwrap());
+    }
+    // The last place, given back by each login.
+    let mut windows = Vec::new();
+    for _ in 0..3 {
+        windows.push(connect(addr, TOKEN).await);
+    }
+    let mut last = TcpStream::connect(addr).await.unwrap();
+    assert!(!closed_within(&mut last, Duration::from_millis(300)).await);
+    let mut over = TcpStream::connect(addr).await.unwrap();
+    assert!(
+        closed_within(&mut over, Duration::from_secs(3)).await,
+        "one more than the allowance is served"
+    );
+    // One that goes gives its place back, and the windows logged in are untouched.
+    drop(idle.pop());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    windows.push(connect(addr, TOKEN).await);
+    for ws in &mut windows {
+        send(ws, ClientMsg::List).await;
+        assert!(sessions_until(ws, |_| true, TIMEOUT).await.is_some());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn messages_over_4_mib_are_refused() {
     use futures_util::SinkExt;

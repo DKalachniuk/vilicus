@@ -714,14 +714,11 @@ async fn challenge(
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .unwrap_or(&destination);
-    let mut roaming = g.roaming.lock().unwrap();
+    let roaming = g.roaming.lock().unwrap();
     if !roaming.allows(origin) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match roaming.challenge() {
-        Some(nonce) => Json(nonce).into_response(),
-        None => StatusCode::TOO_MANY_REQUESTS.into_response(),
-    }
+    Json(roaming.challenge()).into_response()
 }
 
 #[derive(Deserialize)]

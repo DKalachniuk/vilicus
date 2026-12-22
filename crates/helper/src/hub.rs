@@ -18,7 +18,7 @@ use tokio::sync::{Semaphore, SemaphorePermit, broadcast, oneshot, watch};
 use uuid::Uuid;
 use vilicus_protocol::{
     AgentProvider, Allowance, ClaudeRole, ClaudeSpawn, ClaudeState, ControllerInfo,
-    ControllerSettings, DesktopState, FeedAuthor, FeedEntry, FeedKind, JoinRequestInfo,
+    ControllerSettings, DesktopState, FeedAuthor, FeedEntry, FeedKind, JoinRequestInfo, MemberInfo,
     MessageFrom, NeedsYouNote, NewEntry, PeerMsg, ProjectInfo, SessionInfo, SessionStatus,
     SessionTurns,
 };
@@ -301,8 +301,6 @@ pub struct Hub {
 const FAILURES_KEPT: usize = 64;
 /// Why a reply to Vilicus's own "needs you" is refused: no one would read it.
 const VILICUS_ENTRY: &str = "Open the session to answer";
-/// Why a project whose controller is on here isn't renamed.
-const RENAME_REFUSED: &str = "Turn its controller off first";
 
 impl Hub {
     /// Starts serving the session hosts (`cfg.hosts`), and with `cfg.claude` the hook pipe,
@@ -401,10 +399,13 @@ impl Hub {
             settled: AtomicBool::new(false),
             _pruning: pruning,
         });
-        hub.start_claude();
-        // Vilicus's own "needs you" about sessions that moved on while no background part ran
-        // (their records changed at load, without effects).
+        // What the hooks spooled while no background part ran led to, before any newer one.
         let claude = hub.claude.as_ref();
+        for (id, effects) in claude.map(Claude::take_replayed).unwrap_or_default() {
+            hub.on_claude(id, &effects);
+        }
+        hub.start_claude();
+        // Vilicus's own "needs you" about sessions that moved on otherwise.
         (hub.feed).close_stale(hub.now(), |id| claude.is_some_and(|c| c.needs_you(id)));
         feed::spawn_pruning(Arc::downgrade(&hub), prune_stop);
         let weak = Arc::downgrade(&hub);
@@ -813,6 +814,10 @@ impl Hub {
         paused: bool,
     ) -> Result<Uuid, String> {
         let claude = self.claude.as_ref().ok_or_else(|| not_running(id))?;
+        let text = match from {
+            MessageFrom::You { .. } => text,
+            _ => from.quote_tags(&text),
+        };
         let queued = claude.queue(id, from, text, sender, paused, now_ms())?;
         self.notify();
         Ok(queued)
@@ -1439,6 +1444,67 @@ impl Hub {
         true
     }
 
+    /// Takes on the network this machine was let into (`NetworkState::adopt`), saved first: if
+    /// that fails, nothing changes and the error comes back (a network that isn't saved would be
+    /// gone at the next start, and `was_member` with it). Blocking.
+    pub(crate) fn adopt_network(
+        &self,
+        network_id: Uuid,
+        key: NetworkKey,
+        members: &[MemberInfo],
+    ) -> Result<(), String> {
+        {
+            let mut guard = self.network.lock().unwrap();
+            let state = guard.as_mut().ok_or("this machine has no network")?;
+            let mut next = state.clone();
+            next.adopt(network_id, key, members);
+            self.save_network(&next)?;
+            *state = next;
+        }
+        self.network_changed.send_modify(|n| *n += 1);
+        Ok(())
+    }
+
+    /// Writes the membership file with `was_member` set, before the key is given to a machine
+    /// that is let in: whatever happens next, a restart never takes this machine for one that
+    /// never had another member. Why not, if it can't: then the key must not go out. In memory
+    /// nothing changes: the next change made there writes the file as it is (see also
+    /// `save_network_as_is`). Blocking.
+    pub(crate) fn save_as_member(&self) -> Result<(), String> {
+        let guard = self.network.lock().unwrap();
+        let mut next = guard.clone().ok_or("this machine has no network")?;
+        next.was_member = true;
+        self.save_network(&next)
+    }
+
+    /// Writes the membership file as the membership is now (a machine let in didn't take the
+    /// network after `save_as_member`). A failure is only logged: the file then says this machine
+    /// had a member, which refuses more, never less. Blocking.
+    pub(crate) fn save_network_as_is(&self) {
+        let guard = self.network.lock().unwrap();
+        if let Some(state) = guard.as_ref() {
+            let _ = self.save_network(state);
+        }
+    }
+
+    /// Saves `state`, under the network lock; refused while a Reset switches networks (the file
+    /// holds the new one already).
+    fn save_network(&self, state: &NetworkState) -> Result<(), String> {
+        let Some(cfg) = &self.cfg.network else {
+            return Err("this machine has no network".to_owned());
+        };
+        if self.saves_held.load(Ordering::Relaxed) {
+            return Err("this machine is leaving its network".to_owned());
+        }
+        crate::network::save(&cfg.file, state).map_err(|e| {
+            log::line(format!(
+                "can't save the network file {}: {e}",
+                cfg.file.display()
+            ));
+            format!("can't save the network ({e})")
+        })
+    }
+
     pub(crate) fn update_config(&self) -> Option<&UpdateConfig> {
         self.cfg.update.as_ref()
     }
@@ -1487,9 +1553,10 @@ impl Hub {
 
     /// Creates or updates a project (see [`Projects::set`]) and returns it as stored. With
     /// `previous_name`, this helper's sessions labelled with that project take the stored
-    /// name, as do the Claude records of closed ones. A project whose controller is on here
-    /// isn't renamed (its settings, claim and session would keep the old name): its controller
-    /// is turned off first. Blocking: reads and writes `projects.toml`.
+    /// name, as do the Claude records of closed ones and its controller's settings
+    /// ([`Controllers::rename`]). A project whose controller is on here isn't renamed (its
+    /// claim and session would keep the old name): its controller is turned off first.
+    /// Blocking: reads and writes `projects.toml` and `controllers.toml`.
     pub fn set_project(
         &self,
         mut p: ProjectInfo,
@@ -1509,18 +1576,18 @@ impl Hub {
         description: Option<String>,
         missing: MissingFolder,
     ) -> Result<ProjectInfo, SetError> {
-        let renamed = previous_name
-            .as_deref()
-            .map(key)
-            .filter(|k| *k != key(&p.name));
-        if let Some(previous) = renamed {
-            let on = (self.controllers.list().into_iter()).any(|c| {
-                c.settings.on && c.settings.project.as_deref().map(key).as_ref() == Some(&previous)
-            });
-            if on {
-                return Err(SetError::Refused(RENAME_REFUSED.into()));
-            }
+        p.name = check_name("Project", &p.name).map_err(SetError::Refused)?;
+        // With the name unchanged, `controllers.toml` isn't touched, whatever its state.
+        let renamed = (previous_name.as_deref())
+            .filter(|previous| previous.trim() != p.name)
+            .map(key);
+        if let Some(previous) = &renamed {
+            // Before the folder is created; `rename` checks again.
+            (self.controllers)
+                .check_rename(previous, &p.name)
+                .map_err(SetError::Refused)?;
         }
+        let me = self.machine_id().unwrap_or_default();
         let mut projects = self.projects.lock().unwrap();
         p.description = description.unwrap_or_else(|| {
             previous_name
@@ -1529,7 +1596,29 @@ impl Hub {
                 .map(|existing| existing.description)
                 .unwrap_or_default()
         });
-        let stored = projects.store(p, previous_name.as_deref(), missing)?;
+        // The controller's settings first: they are put back if `projects.toml` can't be saved.
+        let new_key = key(&p.name);
+        let mut moved = None;
+        let stored = projects
+            .store_with(p, previous_name.as_deref(), missing, |stored| {
+                if let Some(previous) = &renamed {
+                    moved = self.controllers.rename(previous, &stored.name, me)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| {
+                let undone = match &moved {
+                    Some(before) => self.controllers.rename(&new_key, before, me),
+                    None => return e,
+                };
+                let Err(why) = undone else { return e };
+                let e = format!(
+                    "{}. Its controller's settings are under the new name now: {why}",
+                    e.into_message()
+                );
+                log::line(format!("a project was renamed only in part: {e}"));
+                SetError::Refused(e)
+            })?;
         if let Some(previous) = previous_name.as_deref().map(key) {
             // The hosts keep the new labels for the next background part.
             for session in self.hosts.all() {
@@ -1663,7 +1752,7 @@ impl Hub {
         let refused = |why: String| anyhow::Error::new(Refused(why));
         // Settled before direnv runs, which may take long.
         let claude = match claude {
-            Some(spawn) => {
+            Some(mut spawn) => {
                 let Some(sessions) = &self.claude else {
                     let host = self.hostname();
                     return Err(refused(format!(
@@ -1690,17 +1779,23 @@ impl Hub {
                     crate::claude::first_prompt_from(role, project.as_deref(), from, this_computer)
                         .map_err(refused)?;
                 }
+                if let Some(from) = &spawn.from
+                    && !matches!(from, MessageFrom::You { .. })
+                {
+                    spawn.prompt = spawn.prompt.map(|text| from.quote_tags(&text));
+                }
                 Some((sessions, spawn))
             }
             None => None,
         };
         let mut start = match project {
-            // Only Vilicus's own controllers may take the controllers' task names.
+            // Only Vilicus's own controllers may take the controllers' task names; a restored
+            // session's may read as one only since names are cleaned.
             Some(name) => self
                 .project_start(
                     &name,
                     task,
-                    matches!(role, ClaudeRole::Controller | ClaudeRole::Root),
+                    matches!(role, ClaudeRole::Controller | ClaudeRole::Root) || restore.is_some(),
                 )
                 .map_err(refused)?,
             // The root controller (`Root controller`, in its own folder) is in no project.

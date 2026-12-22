@@ -105,6 +105,10 @@ Add fields only in a way older readers ignore. A different signing scheme needs 
   3. It checks the manifest against the keys in `publisher-keys.txt`, and fails if the key isn't
      one of them.
   4. It copies the manifest into each `dist\<arch>\`.
+
+  Only the signing tool gets `VILICUS_SIGNING_KEY`: the script takes it out of the environment
+  while it builds, because a build runs code of every dependency. The `sign` job builds the tool
+  in a step of its own for the same reason.
 - **GitHub (tag `build-…`):** the `sign` job of `release-build.yml` runs after the three
   packages are built.
   1. It signs one manifest naming the Windows x64, Windows ARM64 and Linux x64 binaries.

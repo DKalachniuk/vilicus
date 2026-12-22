@@ -41,7 +41,7 @@ pub fn acquire_window() -> io::Result<Option<Guard>> {
 }
 
 #[cfg(windows)]
-fn acquire_named(name: &str) -> io::Result<Option<Guard>> {
+pub(crate) fn acquire_named(name: &str) -> io::Result<Option<Guard>> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
         System::Threading::CreateMutexW,
@@ -86,7 +86,7 @@ impl Drop for Guard {
 
 /// Whether someone holds the mutex `name` (it exists only while a handle to it is open).
 #[cfg(windows)]
-fn exists(name: &str) -> io::Result<bool> {
+pub(crate) fn exists(name: &str) -> io::Result<bool> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND},
         System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},

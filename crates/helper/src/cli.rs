@@ -405,8 +405,26 @@ fn background(args: RunArgs, console: bool, start_web: StartWeb) -> anyhow::Resu
             .context("missing helper state directory")?,
     )
     .context("protecting the helper state directory")?;
-    let Some(_instance) = instance::acquire().context("taking the single-instance lock")? else {
-        bail!("another vilicus background is already running");
+    let _instance = match instance::acquire().context("taking the single-instance lock")? {
+        Some(guard) => guard,
+        #[cfg(windows)]
+        None => {
+            let build = vilicus_build::current().map(|b| b.id);
+            match watch::stand_by(signal::PREFIX, build.as_ref(), watch::STAND_BY)
+                .context("waiting for the other background part")?
+            {
+                watch::StandBy::Serve(guard) => guard,
+                watch::StandBy::HandedOver => {
+                    log::line(
+                        "update: this build already runs in the background; leaving it to that",
+                    );
+                    return Ok(());
+                }
+                watch::StandBy::Refuse => bail!("another vilicus background is already running"),
+            }
+        }
+        #[cfg(unix)]
+        None => bail!("another vilicus background is already running"),
     };
     // Every keystroke and every byte of output passes through here, and this process has no
     // window: Windows would throttle it (see `power`).
@@ -438,8 +456,15 @@ fn background(args: RunArgs, console: bool, start_web: StartWeb) -> anyhow::Resu
         migrate_old_entry(exe);
     }
     // Without this exe's path nothing can be installed: skip automatic updates.
+    // An update passes this part's own options on: they may be nowhere else.
     #[cfg(windows)]
-    let update = exe.as_ref().ok().map(|exe| update_config(exe));
+    let update = {
+        let given = RunArgs {
+            token: (args.token.clone()).or_else(|| std::env::var("VILICUS_TOKEN").ok()),
+            ..args.clone()
+        };
+        exe.as_ref().ok().map(|exe| update_config(exe, given))
+    };
     #[cfg(unix)]
     let update = None;
     let claude = exe.as_ref().ok().and_then(|exe| claude_config(exe));
@@ -531,6 +556,14 @@ fn background(args: RunArgs, console: bool, start_web: StartWeb) -> anyhow::Resu
             }
         };
         log::line(format!("{back} of {expected} session(s) back"));
+        // Before the signal: a second start of this build must see that it is up.
+        #[cfg(windows)]
+        let _up = vilicus_build::current().and_then(|build| {
+            watch::mark_up(signal::PREFIX, &build.id).unwrap_or_else(|e| {
+                log::line(format!("couldn't mark this build as up: {e}"));
+                None
+            })
+        });
         // The update watcher waits for this; never fail the start over it.
         #[cfg(windows)]
         if let Err(e) = signal::raise(Signal::Up) {
@@ -623,9 +656,9 @@ fn claude_config(exe: &Path) -> Option<ClaudeConfig> {
 }
 
 /// How the background part running from `exe` takes updates: its own build, a handle on its
-/// image and the hand-over to the watcher (`hand_over`).
+/// image and the hand-over to the watcher (`hand_over`), with the options it was `given`.
 #[cfg(windows)]
-fn update_config(exe: &Path) -> UpdateConfig {
+fn update_config(exe: &Path, given: RunArgs) -> UpdateConfig {
     // Also keeps this exe's build stamp linked in.
     let build = vilicus_build::current();
     let running = build.as_ref().map(|b| b.id.clone());
@@ -643,7 +676,7 @@ fn update_config(exe: &Path) -> UpdateConfig {
     cfg.quiet = update::QUIET;
     cfg.on_placed = Some(Arc::new(
         move |hub: &Hub, placed: Placed, build: BuildId| {
-            hand_over(hub, placed, build, &failed_file, running.as_ref())
+            hand_over(hub, placed, build, &failed_file, running.as_ref(), &given)
         },
     ));
     cfg
@@ -660,14 +693,18 @@ fn hand_over(
     build: BuildId,
     failed_file: &Path,
     running: Option<&BuildId>,
+    given: &RunArgs,
 ) {
     let args = WatchArgs {
         exe: placed.exe.clone(),
         last_good: placed.last_good.clone(),
         build: build.clone(),
         failed_file: failed_file.to_owned(),
+        listen: given.listen.clone(),
+        shell: given.shell.clone(),
     };
-    if let Err(e) = autostart::spawn_watcher(&placed.last_good, &args.to_args()) {
+    let token = given.token.as_deref();
+    if let Err(e) = autostart::spawn_watcher(&placed.last_good, &args.to_args(), token) {
         if let Err(e) = update::put_back(&placed) {
             log::line(format!("update: couldn't put the previous exe back: {e}"));
         }

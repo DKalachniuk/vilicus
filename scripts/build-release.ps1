@@ -93,13 +93,27 @@ function Build-Target([string]$target, [string]$name) {
     Copy-Item "$root\crates\web\static\vendor\LICENSE" "$dist\xterm-LICENSE.txt" -Force
 }
 
+# Builds the signing tool and returns its path.
+function Build-Signer {
+    $file = cargo build --locked -p vilicus-release --message-format=json-render-diagnostics |
+        ForEach-Object { $_ | ConvertFrom-Json } |
+        Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'vilicus-release' -and $_.executable } |
+        ForEach-Object executable
+    if ($LASTEXITCODE) { throw 'building vilicus-release failed' }
+    if (@($file).Count -ne 1) { throw 'Cargo did not report the vilicus-release executable' }
+    $file
+}
+
 # Environment this script touches (directly or through dev-env.ps1), restored at the end.
 $saved = @{}
-foreach ($n in 'Path', 'RUSTUP_TOOLCHAIN', 'NO_COLOR', 'VILICUS_BUILD', 'VILICUS_PUBLISHED', $linkerVar) {
+foreach ($n in 'Path', 'RUSTUP_TOOLCHAIN', 'NO_COLOR', 'VILICUS_BUILD', 'VILICUS_PUBLISHED', 'VILICUS_SIGNING_KEY', $linkerVar) {
     $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process')
 }
 Push-Location $root
 try {
+    # Out of the environment while anything is built: a build runs code of every dependency.
+    $signingKey = $env:VILICUS_SIGNING_KEY
+    Remove-Item Env:VILICUS_SIGNING_KEY -ErrorAction SilentlyContinue
     $os = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
     $proc = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
     if ($os -ne $proc) {
@@ -116,7 +130,7 @@ try {
         if ($SigningKeyFile) {
             if (-not (Test-Path -LiteralPath $SigningKeyFile -PathType Leaf)) { throw "No signing key at $SigningKeyFile" }
             $SigningKeyFile = (Resolve-Path -LiteralPath $SigningKeyFile).Path
-        } elseif (-not $env:VILICUS_SIGNING_KEY) {
+        } elseif (-not $signingKey) {
             throw '-Publish signs the release manifest: give -SigningKeyFile or set VILICUS_SIGNING_KEY (docs\signed-updates.md)'
         }
     } elseif ($SigningKeyFile) {
@@ -150,14 +164,21 @@ try {
         # One manifest names every exe of this build; each dist folder gets a copy.
         $manifest = 'dist\vilicus-release.json'
         $files = foreach ($name in $built) { '--file'; "windows/$name=dist\$name\vilicus.exe" }
-        $keyArgs = if ($SigningKeyFile) { '--key-file', $SigningKeyFile } else { @() }
-        Invoke-Native 'signing the release manifest' {
-            cargo run -p vilicus-release --quiet -- sign --build $buildId --out $manifest @keyArgs @files
+        $keyArgs = @(if ($SigningKeyFile) { '--key-file', $SigningKeyFile })
+        $signer = Build-Signer
+        # Only the signing tool sees the key.
+        if (-not $SigningKeyFile) { $env:VILICUS_SIGNING_KEY = $signingKey }
+        try {
+            Invoke-Native 'signing the release manifest' {
+                & $signer sign --build $buildId --out $manifest @keyArgs @files
+            }
+        } finally {
+            Remove-Item Env:VILICUS_SIGNING_KEY -ErrorAction SilentlyContinue
         }
         # Checked against the publisher keys compiled into the build: a key that isn't one of
         # them signs a build nobody takes.
         Invoke-Native 'checking the release manifest against crates\release\publisher-keys.txt' {
-            cargo run -p vilicus-release --quiet -- verify $manifest @files
+            & $signer verify $manifest @files
         }
         foreach ($name in $built) { Copy-Item $manifest "dist\$name\vilicus-release.json" -Force }
         Remove-Item $manifest

@@ -302,3 +302,24 @@ async fn discover_is_local_only_and_gated() {
         other => panic!("expected an error, got {other:?}"),
     }
 }
+
+#[test]
+fn an_oversized_answer_does_not_hide_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    // Answers the probe with a datagram longer than any answer, then with a good one.
+    let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = other.local_addr().unwrap();
+    other.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let answers = std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let (_, from) = other.recv_from(&mut buf).expect("the probe");
+        other.send_to(&[b'x'; 1024], from).unwrap();
+        let good = br#"{"vilicus":1,"name":"other","port":7005,"tag":"0123456789abcdef"}"#;
+        other.send_to(good, from).unwrap();
+    });
+    let hub = hub_with("a", &dir.path().join("a.toml"), 7001, Vec::new());
+    let found = probe(&hub, &discovery(vec![target]));
+    answers.join().unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].address, "127.0.0.1:7005");
+}

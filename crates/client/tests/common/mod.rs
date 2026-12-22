@@ -318,6 +318,7 @@ pub fn member(name: &str, key: &NetworkKey, id: Uuid, addresses: &[&str]) -> Mac
         addresses: rest.iter().map(|a| a.to_string()).collect(),
         id: Some(id),
         relay: None,
+        this_computer: false,
     }
 }
 

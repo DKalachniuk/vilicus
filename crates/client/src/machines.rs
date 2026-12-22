@@ -103,6 +103,7 @@ pub fn local_machine(listen: Option<&str>, token: String, name: String) -> Machi
         name,
         address: address.to_string(),
         token,
+        this_computer: true,
         ..Default::default()
     }
 }
@@ -150,6 +151,7 @@ pub fn desired_machines(
                         address: local.address.clone(),
                         token: local.token.clone(),
                     }),
+                    this_computer: false,
                 });
             }
         }
@@ -286,6 +288,7 @@ mod tests {
             let local = local_machine(Some(listen), "abc".into(), "PC".into());
             assert_eq!(local.address, want, "{listen}");
             assert_eq!(local.token, "abc");
+            assert!(local.this_computer, "{listen}");
         }
     }
 
@@ -328,6 +331,7 @@ mod tests {
             ("10.0.0.9:7777".to_owned(), Uuid::from_u128(77)),
         ]);
         let list = desired_machines(&local, Some(&net), &extras, &ids);
+        assert!(list[1..].iter().all(|c| !c.this_computer));
         let names: Vec<_> = list.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Laptop", "Office", "Far", "Other"]);
         // The local machine keeps its address and token, and has no key or id (it is reached

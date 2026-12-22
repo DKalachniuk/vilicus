@@ -222,6 +222,8 @@ download fails, Vilicus logs the error and tries again at the next check.
   next to the new one as `vilicus-old-<time>.exe` until nothing runs from it any more.
 - **Upgrading from a version that relied on other machines** requires installing a release
   with GitHub checks on each PC once. Windows no longer send executables to connected machines.
+- **Options** given to `vilicus background` itself (`--listen`, `--shell`, `--token` or
+  `VILICUS_TOKEN`) stay in force after an update and after a rollback.
 - **Restart:** when the background part on this PC runs a newer build than the window, the window
   shows `Vilicus was updated` with a **Restart** button; it closes and starts the new one.
 - **Trial and rollback:** the new background part has 10 minutes to prove itself. It must come up
@@ -231,6 +233,7 @@ download fails, Vilicus logs the error and tries again at the next check.
   `vilicus-failed-<time>.exe`, and the build is noted in `%APPDATA%\vilicus\update-failed.toml`.
   The sidebar shows `update to … failed: …` and the background part skips that build.
   Delete the file (or the entry) to allow it. Once it is up, a normal Quit (exit code 0) doesn't
-  count as a failure: nothing is rolled back or recorded.
+  count as a failure: nothing is rolled back or recorded. Nor does signing out, restarting or
+  shutting down Windows: that ends the trial, and the new build starts at the next logon.
 - **`vilicus build-info [FILE]`:** prints the build id, `published` or `not published`, and the
   processor type of `FILE` (default: this exe). Pipe it (`| Out-Host`) so PowerShell waits.

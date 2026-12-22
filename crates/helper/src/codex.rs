@@ -40,15 +40,18 @@ impl Thread {
     pub fn decode(&mut self, input: &Value, session: &str, state: ClaudeState) -> HookEvent {
         let field = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
         let id = field("session_id");
-        if id.is_empty()
-            || !field("agent_id").is_empty()
-            || self.retired_sessions.iter().any(|previous| previous == id)
-        {
+        if id.is_empty() || !field("agent_id").is_empty() {
             return HookEvent::Other;
         }
         let event = field("hook_event_name");
+        let source = field("source");
+        // /resume can go back to a thread that another one replaced in this terminal.
+        if self.retired_sessions.iter().any(|previous| previous == id)
+            && !(event == "SessionStart" && source == "resume")
+        {
+            return HookEvent::Other;
+        }
         if event == "SessionStart" {
-            let source = field("source");
             let initial =
                 session.is_empty() && matches!(state, ClaudeState::Starting | ClaudeState::Idle);
             let started = input["vilicus_hook_created"].as_u64().unwrap_or_default();
@@ -58,6 +61,7 @@ impl Thread {
                 && started >= self.last_start
             {
                 self.retire(session);
+                self.retired_sessions.retain(|previous| previous != id);
                 self.last_start = started;
                 return HookEvent::parse(input);
             }
@@ -540,6 +544,54 @@ mod tests {
             rollout_completion(&path, "main", "a"),
             Some(HookEvent::Interrupted)
         );
+    }
+
+    #[test]
+    fn resuming_an_earlier_codex_thread_follows_it_again() {
+        let mut thread = Thread::default();
+        let start = |id: &str, source: &str, created: u64| {
+            json!({"hook_event_name":"SessionStart","session_id":id,"source":source,
+                "vilicus_hook_created":created})
+        };
+        let prompt = |id: &str, turn: &str| {
+            json!({"hook_event_name":"UserPromptSubmit","session_id":id,"turn_id":turn,
+                "prompt":"go"})
+        };
+        let started = |event| matches!(event, HookEvent::SessionStart { .. });
+        let submitted = |event| matches!(event, HookEvent::UserPromptSubmit { .. });
+        let idle = ClaudeState::Idle;
+        assert!(started(thread.decode(
+            &start("a", "startup", 10),
+            "",
+            ClaudeState::Starting
+        )));
+        assert!(started(thread.decode(
+            &start("b", "startup", 20),
+            "a",
+            idle
+        )));
+        // A resume of `a` that spooled before `b` started, and anything else about `a`.
+        for late in [
+            start("a", "resume", 15),
+            start("a", "startup", 30),
+            prompt("a", "t1"),
+        ] {
+            assert_eq!(thread.decode(&late, "b", idle), HookEvent::Other, "{late}");
+        }
+        // Back to `a`: its hooks count again, and those of `b` no longer do.
+        assert!(started(thread.decode(&start("a", "resume", 30), "b", idle)));
+        let mut thread: Thread =
+            serde_json::from_slice(&serde_json::to_vec(&thread).unwrap()).unwrap();
+        assert!(submitted(thread.decode(&prompt("a", "t2"), "a", idle)));
+        assert_eq!(
+            thread.decode(&prompt("b", "t3"), "a", idle),
+            HookEvent::Other
+        );
+        assert_eq!(
+            thread.decode(&start("b", "startup", 40), "a", idle),
+            HookEvent::Other
+        );
+        assert!(started(thread.decode(&start("b", "resume", 50), "a", idle)));
     }
 
     #[test]
