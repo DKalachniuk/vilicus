@@ -60,6 +60,8 @@ pub enum WebUiStatus {
     },
     Running {
         listen: std::net::SocketAddr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
     },
     Failed {
         listen: Option<std::net::SocketAddr>,
@@ -73,6 +75,9 @@ pub struct WebGatewayInfo {
     pub network_id: Uuid,
     pub machine_id: Uuid,
     pub listen: std::net::SocketAddr,
+    /// Optional preferred HTTPS origin in addition to the direct listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     /// SEC1 P-256 public keys of phones enrolled at this origin.
     pub devices: Vec<String>,
     /// SHA-256 verifier for this member's pairing card, base64url without padding.

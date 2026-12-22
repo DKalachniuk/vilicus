@@ -33,6 +33,37 @@ key support use a session cookie and need the card again when that cookie expire
 gateway restarts. To reset all phones enrolled here, stop the gateway, delete its pairing
 card and restart. Keep the card and the gateway's identity file when updating.
 
+## Use an HTTPS hostname
+
+Keep the listener on a specific LAN or VPN IP. Each gateway can also use one HTTPS name
+that you control. For example, to open `https://vilicus.example.com` on your phone:
+
+1. Reserve the gateway's LAN address. Configure private DNS for the name on the LAN and
+   VPN. Point it at a trusted reverse proxy, or at the gateway itself for direct HTTPS.
+   Restrict access to your private networks, including on IPv6. Keep the service off the
+   public internet.
+2. Use a certificate for that name trusted by the phone. For a proxy, serve HTTPS on port
+   443 and forward all paths to the gateway over verified HTTPS, for example
+   `https://192.0.2.10:7780`. Trust the gateway's certificate on the proxy. Preserve the
+   original `Host` (including any non-default port), `Origin` and `Authorization` headers,
+   enable WebSocket upgrades and pass through `Sec-WebSocket-Protocol`. Disable caching.
+   Vilicus ignores forwarded host headers. For direct HTTPS, install the certificate as
+   described below and include the listener port in the URL unless it is 443.
+3. While the gateway is running, open **Settings → Web UI → HTTPS hostname**, enter the
+   full URL and click **Apply hostname**. Use only a DNS name and optional port, without a
+   path. The equivalent CLI command is `vilicus web --origin https://vilicus.example.com`.
+   The background process restarts the web listener. Running terminal sessions stay alive.
+4. On the VPN, open `https://vilicus.example.com/api/challenge`. A quoted identifier
+   confirms that the browser reached the gateway. Check for certificate warnings. Scan the
+   refreshed pairing card and open a terminal to verify WebSockets. The browser needs to pair
+   once at the new origin. Your existing IP bookmark and its pairing still work if the phone
+   trusts the IP certificate.
+
+The setting is stored separately in `web-origin` beside `web-listen`. Clear the field and
+apply it, or run `vilicus web --clear-origin`, to return to IP-only access. Restart a
+standalone gateway manually after changing the setting. Use a distinct name per gateway
+and update all gateways before relying on failover from a hostname bookmark.
+
 ## One phone bookmark for multiple machines
 
 Update the Vilicus background process on each Windows or Linux machine you want to serve the UI.
@@ -45,7 +76,8 @@ standalone `vilicus-web` on that address before enabling the embedded one. For a
 firewall rule, pass the installed **vilicus.exe** path to `scripts/allow-web.ps1`.
 
 The phone must be able to reach each chosen address through the VPN and trust its HTTPS
-certificate. For managed devices, provision a certificate valid for each gateway IP, signed
+certificate. For managed devices, provision a certificate valid for each gateway IP
+and any DNS name served directly by the gateway, signed
 by a CA trusted on the phone. The gateway reads the PEM certificate chain and its private key from
 `identity-<IP>.pem` in the same directory as the pairing card (IPv6 colons become underscores).
 Keep the private key on its gateway. Browser certificate-warning exceptions can prevent service

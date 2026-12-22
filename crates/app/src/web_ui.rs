@@ -45,7 +45,7 @@ impl Status {
 
     fn address(&self) -> Option<SocketAddr> {
         match self {
-            Self::Live(WebUiStatus::Starting { listen } | WebUiStatus::Running { listen }) => {
+            Self::Live(WebUiStatus::Starting { listen } | WebUiStatus::Running { listen, .. }) => {
                 Some(*listen)
             }
             Self::Live(WebUiStatus::Failed { listen, .. }) => *listen,
@@ -58,6 +58,8 @@ impl Status {
 pub(super) struct Controls {
     address: String,
     edited: bool,
+    origin: String,
+    last_origin: Option<String>,
     message: Option<Result<&'static str, String>>,
 }
 
@@ -95,9 +97,17 @@ impl Controls {
                 );
                 return;
             }
-            Status::Live(WebUiStatus::Running { listen }) => {
+            Status::Live(WebUiStatus::Running { listen, origin }) => {
+                if self.last_origin != *origin {
+                    self.last_origin.clone_from(origin);
+                    self.origin = origin.clone().unwrap_or_default();
+                }
                 ui.horizontal_wrapped(|ui| {
-                    ui.hyperlink(format!("https://{listen}"));
+                    ui.hyperlink(
+                        origin
+                            .clone()
+                            .unwrap_or_else(|| format!("https://{listen}")),
+                    );
                     if ui.add(button("Open pairing card", false)).clicked() {
                         match vilicus_web::pairing_card(*listen) {
                             Ok(path) => match url::Url::from_file_path(path) {
@@ -184,6 +194,23 @@ impl Controls {
                 );
             }
         });
+        if status.running() {
+            ui.collapsing("HTTPS hostname", |ui| {
+                hint(ui, "Optional. Set up DNS and a trusted certificate first. Leave blank to use the IP address.");
+                ui.add(egui::TextEdit::singleline(&mut self.origin)
+                    .hint_text("https://vilicus.example.com")
+                    .desired_width(f32::INFINITY));
+                let value = self.origin.trim();
+                let changed = value != self.last_origin.as_deref().unwrap_or_default();
+                if ui.add_enabled(changed, button("Apply hostname", changed)).clicked() {
+                    self.message = Some(
+                        vilicus_web::configure_origin((!value.is_empty()).then_some(value))
+                            .map(|()| "Hostname saved. The web gateway will restart.")
+                            .map_err(|e| format!("{e:#}")),
+                    );
+                }
+            });
+        }
         if let Some(message) = &self.message {
             match message {
                 Ok(note) => hint(ui, note),

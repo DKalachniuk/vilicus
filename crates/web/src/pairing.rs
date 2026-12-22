@@ -59,7 +59,18 @@ fn card_code(html: &str) -> Option<&str> {
     (code.len() == 32 && code.bytes().all(|b| b.is_ascii_hexdigit())).then_some(code)
 }
 
-pub fn load_or_create_card(path: &Path, origin: &str, fingerprint: &str) -> Result<String> {
+pub fn load_or_create_card(
+    path: &Path,
+    origins: &crate::origin::Origins,
+    fingerprint: &str,
+) -> Result<String> {
+    let origin = origins.preferred();
+    let direct = &origins.direct;
+    let notice = if origins.named.is_some() {
+        "<p>The named address requires a trusted certificate for that hostname. If a proxy handles HTTPS, its certificate differs from the direct gateway certificate.</p>"
+    } else {
+        ""
+    };
     let previous = match fs::read_to_string(path) {
         Ok(card) => Some(card),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -92,7 +103,7 @@ pub fn load_or_create_card(path: &Path, origin: &str, fingerprint: &str) -> Resu
 <h1><img alt="" width="36" height="36" style="vertical-align:middle" src="data:image/svg+xml;base64,{icon}"> Pair with Vilicus</h1><p>Connect your phone to the VPN, then scan this code with its camera.</p>
 {qr}<p>Or open <a href="{origin}">{origin}</a> and enter {CODE_MARKER}{code}</code></span>.</p>
 <p>You can also enter this code at another enabled gateway in the same Vilicus network after the gateways sync.</p>
-<p>Verify the gateway certificate on first use. Its SHA-256 fingerprint is <code>{fingerprint}</code>.</p>
+{notice}<p>For direct access at <a href="{direct}">{direct}</a>, verify the gateway certificate on first use. Its SHA-256 fingerprint is <code>{fingerprint}</code>.</p>
 <p>Updates and restarts keep this code. To revoke it, stop the gateway, delete this card, and restart.</p>"#
     );
     if previous.as_deref() != Some(&html) {
@@ -113,10 +124,24 @@ mod tests {
     fn existing_phone_pairing_survives_upgrade_and_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pair.html");
-        let origin = "https://127.0.0.1:7780";
+        let origin = crate::origin::Origins {
+            direct: "https://127.0.0.1:7780".into(),
+            named: None,
+        };
         let original = "925abcc3a4b34f538146960204e5249f";
         fs::write(&path, format!("and enter <code>{original}</code>")).unwrap();
-        let start = || load_or_create_card(&path, origin, "fingerprint").unwrap();
+        let start = || load_or_create_card(&path, &origin, "fingerprint").unwrap();
+        let named = crate::origin::Origins {
+            direct: origin.direct.clone(),
+            named: Some("https://desk.example".into()),
+        };
+        assert_eq!(
+            load_or_create_card(&path, &named, "fingerprint").unwrap(),
+            original
+        );
+        let html = fs::read_to_string(&path).unwrap();
+        assert!(html.contains("https://desk.example"));
+        assert!(html.contains(&origin.direct));
         assert_eq!(start(), original);
         let card = fs::read_to_string(&path).unwrap();
         assert!(card.contains(r#"rel="icon" href="data:image/svg+xml;base64,"#));
@@ -126,7 +151,7 @@ mod tests {
         assert_ne!(fresh, original);
         assert_eq!(start(), fresh);
         fs::write(&path, "incomplete card").unwrap();
-        assert!(load_or_create_card(&path, origin, "fingerprint").is_err());
+        assert!(load_or_create_card(&path, &origin, "fingerprint").is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "incomplete card");
     }
 }

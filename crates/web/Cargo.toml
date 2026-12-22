@@ -20,6 +20,7 @@ if-addrs = "0.15.0"
 tempfile = "3"
 tokio.workspace = true
 toml = "1.2"
+url = "2"
 vilicus-client = { path = "../client" }
 vilicus-protocol = { path = "../protocol" }
 vilicus-term = { path = "../term" }

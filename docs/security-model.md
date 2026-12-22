@@ -27,6 +27,10 @@ Notes:
 - **Tokens from other computers** are refused once a machine has (or ever had) other members, so
   a copied token stops working when you use the network.
 - **The web gateway** is off until you enable it, and listens only on the address you choose.
+  An optional [HTTPS hostname](web-ui.md#use-an-https-hostname) adds one exact browser
+  origin. A reverse proxy terminating HTTPS can read pairing codes, terminal contents
+  and input. Only use a proxy you trust and verify its upstream TLS connection. The
+  fingerprint on the pairing card belongs to the direct gateway.
 
 ## Updates (Windows)
 

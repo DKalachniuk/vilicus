@@ -1,5 +1,6 @@
 mod fleet;
 mod follow;
+mod origin;
 mod pairing;
 mod roaming;
 mod terminal;
@@ -14,6 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use fleet::Fleet;
+use origin::{Destination, Origins};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,7 +32,7 @@ use vilicus_protocol::WebUiStatus;
 struct Gateway {
     roaming: Mutex<roaming::Roaming>,
     fleet: Arc<Fleet>,
-    origin: String,
+    origins: Origins,
     cookie: String,
 }
 type Shared = Arc<Gateway>;
@@ -125,11 +127,31 @@ pub fn configure(listen: Option<&str>) -> Result<()> {
 }
 
 fn save_listen(path: &Path, listen: Option<SocketAddr>) -> Result<()> {
-    if let Some(listen) = listen {
+    save_setting(path, listen.map(|s| s.to_string()))
+}
+
+fn read_origin(dir: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(dir.join("web-origin")) {
+        Ok(text) => origin::parse(&text).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("Reading the web UI origin"),
+    }
+}
+
+/// Keep the URL independent of the listener, including across DHCP moves.
+pub fn configure_origin(value: Option<&str>) -> Result<()> {
+    save_setting(
+        &vilicus_helper::config::config_dir().join("web-origin"),
+        value.map(origin::parse).transpose()?,
+    )
+}
+
+fn save_setting(path: &Path, value: Option<String>) -> Result<()> {
+    if let Some(value) = value {
         let dir = path.parent().context("Missing settings directory")?;
         fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        std::io::Write::write_all(&mut file, listen.to_string().as_bytes())?;
+        std::io::Write::write_all(&mut file, value.as_bytes())?;
         file.persist(path)?;
     } else if let Err(e) = fs::remove_file(path)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -152,11 +174,18 @@ pub fn pairing_card(listen: SocketAddr) -> Result<PathBuf> {
 }
 
 pub fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let usage = "Usage: vilicus web [IP:PORT | --enable IP:PORT | --disable | --devices IP:PORT | --revoke IP:PORT PHONE_ID]";
+    let usage = "Usage: vilicus web [IP:PORT | --enable IP:PORT | --disable | --origin https://HOST[:PORT] | --clear-origin | --devices IP:PORT | --revoke IP:PORT PHONE_ID]";
     let first = args.next().unwrap_or_else(|| "127.0.0.1:7780".into());
     if matches!(first.as_str(), "-h" | "--help") {
         println!("{usage}");
         return Ok(());
+    }
+    if first == "--origin" || first == "--clear-origin" {
+        let value = (first == "--origin")
+            .then(|| args.next().context(usage))
+            .transpose()?;
+        ensure!(args.next().is_none(), "{usage}");
+        return configure_origin(value.as_deref());
     }
     if first == "--devices" || first == "--revoke" {
         let state = gateway_dirs()?.1;
@@ -183,7 +212,13 @@ pub fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     let listen = address(&first)?;
     ensure!(args.next().is_none(), "{usage}");
     let (dir, web_dir) = gateway_dirs()?;
-    tokio::runtime::Runtime::new()?.block_on(serve(listen, &dir, &web_dir, || {}))
+    tokio::runtime::Runtime::new()?.block_on(serve(
+        listen,
+        &dir,
+        &web_dir,
+        read_origin(&dir)?,
+        || {},
+    ))
 }
 
 /// Runs inside the desktop's background process. Dropping the dedicated runtime also
@@ -215,8 +250,8 @@ pub fn start_configured(status: watch::Sender<WebUiStatus>) {
                         report(WebUiStatus::Starting { listen });
                     }
                     let result = gateway_dirs().and_then(|(dir, state)| {
-                        run_configured(&dir, &state, listen, delay, || {
-                            report(WebUiStatus::Running { listen })
+                        run_configured(&dir, &state, listen, delay, |origin| {
+                            report(WebUiStatus::Running { listen, origin })
                         })
                     });
                     match result {
@@ -301,27 +336,36 @@ fn run_configured(
     state: &Path,
     listen: SocketAddr,
     delay: Duration,
-    ready: impl FnOnce(),
+    ready: impl FnOnce(Option<String>),
 ) -> Result<()> {
     let config = dir.join("web-listen");
+    let named = read_origin(dir)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     rt.block_on(async {
         tokio::select! {
-            result = serve(listen, dir, state, ready) => result,
-            _ = async {
+            result = serve(listen, dir, state, named.clone(), || ready(named.clone())) => result,
+            result = async {
                 loop {
                     tokio::time::sleep(delay).await;
                     if !matches!(configured(&config), Ok(Some(addr)) if addr == listen) { break; }
+                    if read_origin(dir)? != named { break; }
                 }
-            } => Ok(()),
+                Ok(())
+            } => result,
         }
     })
 }
 
-async fn serve(listen: SocketAddr, dir: &Path, web_dir: &Path, ready: impl FnOnce()) -> Result<()> {
+async fn serve(
+    listen: SocketAddr,
+    dir: &Path,
+    web_dir: &Path,
+    named: Option<String>,
+    ready: impl FnOnce(),
+) -> Result<()> {
     let _logs = vilicus_helper::action_log::init();
     let listener = TcpListener::bind(listen).context("Binding the web gateway")?;
     listener.set_nonblocking(true)?;
@@ -333,12 +377,21 @@ async fn serve(listen: SocketAddr, dir: &Path, web_dir: &Path, ready: impl FnOnc
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (tls, fingerprint) = pairing::tls(web_dir, listen).await?;
     let card = web_dir.join(card_name(listen));
-    let origin = format!("https://{listen}");
-    let code = pairing::load_or_create_card(&card, &origin, &fingerprint)?;
+    let origins = Origins {
+        direct: origin::direct(listen),
+        named,
+    };
+    let code = pairing::load_or_create_card(&card, &origins, &fingerprint)?;
     let state = Arc::new(Gateway {
-        roaming: Mutex::new(roaming::Roaming::load(dir, web_dir, listen, &code)?),
+        roaming: Mutex::new(roaming::Roaming::load(
+            dir,
+            web_dir,
+            listen,
+            &code,
+            origins.named.clone(),
+        )?),
         fleet,
-        origin,
+        origins,
         cookie: Uuid::new_v4().simple().to_string(),
     });
     let updating = state.clone();
@@ -358,10 +411,18 @@ async fn serve(listen: SocketAddr, dir: &Path, web_dir: &Path, ready: impl FnOnc
         }
     });
     println!(
-        "Vilicus is listening at {}. Open {} on this PC to pair your phone.",
-        state.origin,
+        "Vilicus is listening on {listen}. Phone URL {}. Open {} on this PC to pair your phone.",
+        state.origins.preferred(),
         card.display()
     );
+    let app = routes(state).layer(middleware::from_fn(log_request));
+    let server = axum_server::from_tcp_rustls(listener, tls)?;
+    ready();
+    server.serve(app.into_make_service()).await?;
+    Ok(())
+}
+
+fn routes(state: Shared) -> Router {
     let mut digest = Sha256::new();
     for contents in [
         include_bytes!("../static/index.html").as_slice(),
@@ -389,7 +450,7 @@ async fn serve(listen: SocketAddr, dir: &Path, web_dir: &Path, ready: impl FnOnc
         .route("/api/ready", get(|| async { StatusCode::NO_CONTENT }))
         .route("/api/session/{id}", get(session))
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticated));
-    let app = Router::new()
+    Router::new()
         .merge(api)
         .merge(icon_routes())
         .route("/api/login", post(login))
@@ -462,12 +523,7 @@ async fn serve(listen: SocketAddr, dir: &Path, web_dir: &Path, ready: impl FnOnc
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(headers))
         .layer(middleware::from_fn_with_state(state.clone(), cors))
-        .layer(middleware::from_fn(log_request))
-        .with_state(state);
-    let server = axum_server::from_tcp_rustls(listener, tls)?;
-    ready();
-    server.serve(app.into_make_service()).await?;
-    Ok(())
+        .with_state(state)
 }
 
 async fn log_request(req: Request, next: Next) -> Response {
@@ -509,13 +565,27 @@ async fn headers(req: Request, next: Next) -> Response {
     response
 }
 
-async fn cors(State(g): State<Shared>, req: Request, next: Next) -> Response {
+async fn cors(State(g): State<Shared>, mut req: Request, next: Next) -> Response {
+    let Some(destination) = g.origins.destination(&req) else {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    };
+    req.extensions_mut().insert(destination);
     let methods = if req.uri().path() == "/api/actions" {
         "POST"
     } else {
         "GET"
     };
     let origin = req.headers().get(header::ORIGIN).cloned();
+    if origin.as_ref().is_some_and(|o| o.to_str().is_err())
+        || req
+            .headers()
+            .get_all(header::ORIGIN)
+            .iter()
+            .nth(1)
+            .is_some()
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let allowed = origin
         .as_ref()
         .and_then(|v| v.to_str().ok())
@@ -542,12 +612,17 @@ async fn cors(State(g): State<Shared>, req: Request, next: Next) -> Response {
     res
 }
 
-async fn authenticated(State(g): State<Shared>, mut req: Request, next: Next) -> Response {
+async fn authenticated(
+    State(g): State<Shared>,
+    axum::Extension(Destination(destination)): axum::Extension<Destination>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let origin = req
         .headers()
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or(&g.origin);
+        .unwrap_or(&destination);
     let proof = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -566,7 +641,7 @@ async fn authenticated(State(g): State<Shared>, mut req: Request, next: Next) ->
             .roaming
             .lock()
             .unwrap()
-            .verify(origin, req.uri().path(), proof);
+            .verify(origin, &destination, req.uri().path(), proof);
         if let Some(key) = key {
             let phone = Phone(origin.to_owned(), key);
             req.extensions_mut().insert(phone);
@@ -580,7 +655,7 @@ async fn authenticated(State(g): State<Shared>, mut req: Request, next: Next) ->
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.split(';').any(|p| p.trim() == expected));
-    if valid && origin == g.origin {
+    if valid && origin == destination {
         next.run(req).await
     } else {
         StatusCode::UNAUTHORIZED.into_response()
@@ -630,11 +705,15 @@ async fn browser_action(body: String) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn challenge(State(g): State<Shared>, headers: HeaderMap) -> Response {
+async fn challenge(
+    State(g): State<Shared>,
+    axum::Extension(Destination(destination)): axum::Extension<Destination>,
+    headers: HeaderMap,
+) -> Response {
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or(&g.origin);
+        .unwrap_or(&destination);
     let mut roaming = g.roaming.lock().unwrap();
     if !roaming.allows(origin) {
         return StatusCode::FORBIDDEN.into_response();
@@ -653,11 +732,12 @@ struct Enrollment {
 
 async fn enroll(
     State(g): State<Shared>,
+    axum::Extension(destination): axum::Extension<Destination>,
     headers: HeaderMap,
     Json(body): Json<Enrollment>,
 ) -> Response {
     let mut roaming = g.roaming.lock().unwrap();
-    if !same_origin(&headers, &g) || !roaming.accepts_card(&body.code) {
+    if !same_origin(&headers, &destination) || !roaming.accepts_card(&body.code) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match roaming.enroll(&body.key) {
@@ -690,8 +770,8 @@ async fn fleet_view(State(g): State<Shared>) -> Response {
     .into_response()
 }
 
-fn same_origin(headers: &HeaderMap, g: &Gateway) -> bool {
-    headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some(g.origin.as_str())
+fn same_origin(headers: &HeaderMap, destination: &Destination) -> bool {
+    headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some(destination.0.as_str())
 }
 
 #[derive(Deserialize)]
@@ -699,8 +779,13 @@ struct Login {
     code: String,
 }
 
-async fn login(State(g): State<Shared>, headers: HeaderMap, Json(body): Json<Login>) -> Response {
-    if !same_origin(&headers, &g) {
+async fn login(
+    State(g): State<Shared>,
+    axum::Extension(destination): axum::Extension<Destination>,
+    headers: HeaderMap,
+    Json(body): Json<Login>,
+) -> Response {
+    if !same_origin(&headers, &destination) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if !g.roaming.lock().unwrap().accepts_card(&body.code) {
@@ -726,11 +811,12 @@ async fn sessions(State(g): State<Shared>) -> impl IntoResponse {
 async fn session(
     State(g): State<Shared>,
     RoutePath(id): RoutePath<Uuid>,
+    axum::Extension(destination): axum::Extension<Destination>,
     headers: HeaderMap,
     phone: Option<axum::Extension<Phone>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if phone.is_none() && !same_origin(&headers, &g) {
+    if phone.is_none() && !same_origin(&headers, &destination) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some((machine, info)) = g.fleet.find(id) else {
@@ -753,6 +839,102 @@ async fn session(
 #[cfg(test)]
 mod embedded_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pairing_and_cookie_login_follow_the_actual_https_authority() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = TcpListener::bind("127.0.0.1:0").unwrap();
+        fs::write(
+            dir.path().join("helper.toml"),
+            format!(
+                "token = 'test'\nlisten = '{}'",
+                helper.local_addr().unwrap()
+            ),
+        )
+        .unwrap();
+        let addr = "127.0.0.1:7780".parse().unwrap();
+        let named = "https://desk.example";
+        let code = "0123456789abcdef0123456789abcdef";
+        let app = routes(Arc::new(Gateway {
+            origins: Origins {
+                direct: origin::direct(addr),
+                named: Some(named.into()),
+            },
+            roaming: Mutex::new(
+                roaming::Roaming::load(dir.path(), dir.path(), addr, code, Some(named.into()))
+                    .unwrap(),
+            ),
+            fleet: Fleet::start(dir.path()).unwrap(),
+            cookie: "test".into(),
+        }));
+        let post = |path: &str, host: &str, origin: &str| {
+            let key = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                [4u8; 65],
+            );
+            let req = Request::post(path)
+                .header("host", host)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"code":code,"key":key}).to_string(),
+                ))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        for path in ["/api/login", "/api/enroll"] {
+            for (host, source) in [
+                ("desk.example", named),
+                ("127.0.0.1:7780", "https://127.0.0.1:7780"),
+            ] {
+                assert_eq!(
+                    post(path, host, source).await.unwrap().status(),
+                    StatusCode::NO_CONTENT
+                );
+            }
+            assert!(
+                post(path, "127.0.0.1:7780", named)
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_client_error()
+            );
+            assert!(
+                post(path, "desk.example", "https://other.example")
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_client_error()
+            );
+            assert_eq!(
+                post(path, "other.example", named).await.unwrap().status(),
+                StatusCode::MISDIRECTED_REQUEST
+            );
+        }
+        let req = Request::get("/api/ready")
+            .header("host", "desk.example:443")
+            .header("cookie", "__Host-vilicus=test")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let req = Request::get("/api/challenge")
+            .header("host", "desk.example")
+            .header("origin", "https://other.example")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+    }
 
     #[tokio::test]
     async fn browser_and_home_screen_icons_are_served_and_cached() {
@@ -834,7 +1016,7 @@ mod embedded_tests {
         fs::write(&config, addr.to_string()).unwrap();
         let delay = Duration::from_millis(20);
         assert!(
-            run_configured(dir.path(), state.path(), addr, delay, || panic!(
+            run_configured(dir.path(), state.path(), addr, delay, |_| panic!(
                 "busy port"
             ))
             .is_err()
@@ -850,15 +1032,24 @@ mod embedded_tests {
             ),
         )
         .unwrap();
+        let origin_path = dir.path().join("web-origin");
+        run_configured(dir.path(), state.path(), addr, delay, |origin| {
+            assert!(origin.is_none());
+            save_setting(&origin_path, Some("https://desk.example".into())).unwrap();
+        })
+        .unwrap();
         let mut ready = false;
-        run_configured(dir.path(), state.path(), addr, delay, || {
+        run_configured(dir.path(), state.path(), addr, delay, |origin| {
+            assert_eq!(origin.as_deref(), Some("https://desk.example"));
             assert!(state.path().join(card_name(addr)).exists());
             assert!(TcpListener::bind(addr).is_err());
             ready = true;
+            save_setting(&origin_path, None).unwrap();
             fs::remove_file(&config).unwrap();
         })
         .unwrap();
         assert!(ready);
+        assert_eq!(read_origin(dir.path()).unwrap(), None);
         TcpListener::bind(addr).expect("disable releases the listener");
     }
 
@@ -876,18 +1067,21 @@ mod embedded_tests {
         save_listen(&config, Some(old)).unwrap();
         let code = pairing::load_or_create_card(
             &state.path().join(card_name(old)),
-            &format!("https://{old}"),
+            &Origins {
+                direct: origin::direct(old),
+                named: None,
+            },
             "fingerprint",
         )
         .unwrap();
         let phone =
             base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [4u8; 65]);
-        roaming::Roaming::load(dir.path(), state.path(), old, &code)
+        roaming::Roaming::load(dir.path(), state.path(), old, &code, None)
             .unwrap()
             .enroll(&phone)
             .unwrap();
         let delay = Duration::from_millis(20);
-        assert!(run_configured(dir.path(), state.path(), old, delay, || panic!("gone")).is_err());
+        assert!(run_configured(dir.path(), state.path(), old, delay, |_| panic!("gone")).is_err());
 
         let mut follow = follow::Follow::default();
         let moved = follow::Located::Moved(new);
@@ -910,7 +1104,7 @@ mod embedded_tests {
         )
         .unwrap();
         let mut ready = false;
-        run_configured(dir.path(), state.path(), new, delay, || {
+        run_configured(dir.path(), state.path(), new, delay, |_| {
             let card = fs::read_to_string(state.path().join(card_name(new))).unwrap();
             assert!(card.contains(&code), "the pairing code is kept");
             assert!(
