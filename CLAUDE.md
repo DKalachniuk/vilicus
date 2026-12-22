@@ -387,6 +387,8 @@ release build of the app takes ~1 min (ARM64 native).
     A Stop without the field keeps it (builds without it, or an unreachable task
     registry), so such builds close as before if no snapshot ever listed work. The supervisor's
     close is traced as the `supervisor_auto_close` diagnostic stage.
+  - **Compaction** fires a SessionStart with source `compact`, also in the middle of a turn: a
+    working or waiting session stays that way, unless its turn is a typed `/compact`.
   - **Esc fires no Stop:** the session would stay `working`; Claude's `idle_prompt` Notification
     recovers it.
   - **Pause:** never a second Esc into a session within 2 s of its last one, nor while it

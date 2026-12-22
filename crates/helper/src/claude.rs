@@ -597,7 +597,7 @@ impl Record {
             HookEvent::SessionStart {
                 claude_session,
                 transcript,
-                ..
+                source,
             } => {
                 if self.provider == AgentProvider::Codex
                     && !self.claude_session.is_empty()
@@ -613,7 +613,14 @@ impl Record {
                 }
                 changed |= self.stuck;
                 self.stuck = false;
-                changed |= self.set_state(ClaudeState::Idle, &mut fx);
+                // Claude Code compacts by itself in the middle of a turn, which then goes on.
+                // A turn that is only `/compact` ends here.
+                let mid_turn = source == "compact"
+                    && matches!(self.state, ClaudeState::Working | ClaudeState::Waiting)
+                    && (self.turns.last()).is_none_or(|t| !t.prompt.starts_with("/compact"));
+                if !mid_turn {
+                    changed |= self.set_state(ClaudeState::Idle, &mut fx);
+                }
             }
             HookEvent::UserPromptSubmit { prompt } => {
                 let held_draft = std::mem::take(&mut self.unconfirmed_draft);
@@ -3194,6 +3201,45 @@ mod tests {
         let fx = r.apply(frame(3), &stop("x"), NOW);
         assert!(fx.contains(&Effect::LeftWaiting));
         assert_eq!(r.waiting, None);
+    }
+
+    #[test]
+    fn compaction_ends_no_turn() {
+        let compact = HookEvent::SessionStart {
+            claude_session: "s2".into(),
+            transcript: "C:/t2.jsonl".into(),
+            source: "compact".into(),
+        };
+        // Midway: still working, so nothing is typed into the turn.
+        let cfg = typing();
+        let mut r = idle();
+        r.apply(frame(2), &prompt("build it"), NOW + 1);
+        r.queue.push(queued(1, "Acme"));
+        r.apply(frame(3), &compact, NOW + 2);
+        assert_eq!(r.state, ClaudeState::Working);
+        assert_eq!(r.claude_session, "s2");
+        assert_eq!(r.transcript, "C:/t2.jsonl");
+        assert_eq!(r.step(LATER, &cfg, false, true).0, None);
+        r.apply(frame(4), &stop("built"), LATER);
+        assert_eq!(r.turns.last().unwrap().reply.as_deref(), Some("built"));
+        assert!(r.step(LATER + 1_000, &cfg, false, true).0.is_some());
+
+        // `/compact` typed while idle, whether or not it was reported as a prompt.
+        for command in [None, Some("/compact"), Some("/compact keep the plan")] {
+            let mut r = idle();
+            if let Some(command) = command {
+                r.apply(frame(2), &prompt(command), NOW + 1);
+            }
+            r.apply(frame(3), &compact, NOW + 2);
+            assert_eq!(r.state, ClaudeState::Idle, "{command:?}");
+        }
+        // It proves that Claude started.
+        let mut r = record();
+        assert!(
+            r.apply(frame(1), &compact, NOW)
+                .contains(&Effect::LeftStart)
+        );
+        assert_eq!(r.state, ClaudeState::Idle);
     }
 
     #[test]
