@@ -22,6 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     ops::ControlFlow,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
@@ -83,42 +84,72 @@ pub(crate) async fn run(
     wake: Wake,
     commands: mpsc::UnboundedReceiver<Command>,
 ) {
-    let mut link = Link::new(state.clone(), wake, commands);
-    let mut retry = FIRST_RETRY;
-    let mut first_attempt = true;
+    let mut link = Link::new(state, wake, commands);
+    let mut wait = None;
     loop {
-        // The config as it is now: a rename or new addresses apply from here.
-        let (config, last) = {
-            let s = lock(&state);
-            (s.config.clone(), s.last_address.clone())
-        };
-        // Not under this machine's lock: one lock at a time.
-        let via = config
-            .relay
-            .as_ref()
-            .map(|relay| relay_name(&machines, &state, &relay.address));
-        // The UI's requests are handled meanwhile, so none waits for the connection.
-        let attempt = tokio::select! {
-            result = connect(&config, last.as_deref(), via.as_deref(), Profile::Desktop { first_attempt }) => result,
-            () = link.offline() => return,
-        };
-        first_attempt = false;
-        match attempt {
-            Ok(Login { conn, about }) => {
-                retry = FIRST_RETRY;
-                link.connected(about);
-                match link.online(conn).await {
-                    Some(reason) => link.disconnected(reason),
-                    None => return,
-                }
+        // A panic in here (a bug, or output the screen model can't take) must not end the task:
+        // the machine would look connected for ever.
+        let step = AssertUnwindSafe(attempt(&mut link, &machines, wait)).catch_unwind();
+        let logged_in = match step.await {
+            Ok(ControlFlow::Break(())) => return,
+            Ok(ControlFlow::Continue(logged_in)) => logged_in,
+            Err(_) => {
+                // Waking the UI can be what panics; the state is set by then.
+                let _ = catch_unwind(AssertUnwindSafe(|| link.crashed()));
+                false
             }
-            Err(reason) => link.disconnected(reason),
-        }
+        };
+        wait = Some(match wait {
+            Some(wait) if !logged_in => (wait * 2).min(MAX_RETRY),
+            _ => FIRST_RETRY,
+        });
+    }
+}
+
+/// One attempt to connect, after `wait` (none: the first), and the connection it gives until
+/// that ends. Continues with whether it logged in; breaks when the client is gone.
+async fn attempt(
+    link: &mut Link,
+    machines: &Machines,
+    wait: Option<Duration>,
+) -> ControlFlow<(), bool> {
+    if let Some(wait) = wait {
         tokio::select! {
-            () = sleep(retry) => {}
-            () = link.offline() => return,
+            () = sleep(wait) => {}
+            () = link.offline() => return ControlFlow::Break(()),
         }
-        retry = (retry * 2).min(MAX_RETRY);
+    }
+    // The config as it is now: a rename or new addresses apply from here.
+    let (config, last) = {
+        let s = lock(&link.state);
+        (s.config.clone(), s.last_address.clone())
+    };
+    // Not under this machine's lock: one lock at a time.
+    let via = config
+        .relay
+        .as_ref()
+        .map(|relay| relay_name(machines, &link.state, &relay.address));
+    let profile = Profile::Desktop {
+        first_attempt: wait.is_none(),
+    };
+    // The UI's requests are handled meanwhile, so none waits for the connection.
+    let result = tokio::select! {
+        result = connect(&config, last.as_deref(), via.as_deref(), profile) => result,
+        () = link.offline() => return ControlFlow::Break(()),
+    };
+    match result {
+        Ok(Login { conn, about }) => {
+            link.connected(about);
+            match link.online(conn).await {
+                Some(reason) => link.disconnected(reason),
+                None => return ControlFlow::Break(()),
+            }
+            ControlFlow::Continue(true)
+        }
+        Err(reason) => {
+            link.disconnected(reason);
+            ControlFlow::Continue(false)
+        }
     }
 }
 
@@ -979,6 +1010,13 @@ impl Link {
             s.via = None;
             true
         });
+    }
+
+    /// After a panic in the machine's task: the screens may be half updated, so they go (the
+    /// next connection attaches again and gets fresh ones).
+    fn crashed(&mut self) {
+        lock(&self.state).screens.clear();
+        self.disconnected("internal error; reconnecting".to_owned());
     }
 
     /// Handles the UI's requests while there is no connection; returns when the client is
