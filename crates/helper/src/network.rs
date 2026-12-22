@@ -162,24 +162,27 @@ pub struct NetworkState {
 }
 
 /// A machine's name as a window or another machine gave it, checked like a task name (1–40
-/// characters, trimmed) once control and bidi control characters (overrides, embeddings,
-/// isolates and marks, which could make a name read as another) are dropped; why not, if it
-/// isn't one.
+/// characters, trimmed, without what [`strip_controls`] drops); why not, if it isn't one.
 pub fn check_machine_name(name: &str) -> Result<String, String> {
-    crate::projects::check_name("Machine", &strip_controls(name, false))
+    crate::projects::check_name("Machine", name)
 }
 
 /// `text` (what another machine, a controller or Claude wrote) without its control and bidi
-/// control characters (see [`check_machine_name`]), before it is kept or shown. With `lines`,
-/// line breaks and tabs stay (`\r\n` and a lone `\r` as `\n`).
+/// control characters (overrides, embeddings, isolates and marks, which could make a name read
+/// as another) and Unicode's line and paragraph separators, before it is kept or shown. With
+/// `lines`, line breaks and tabs stay (each kind of line break as `\n`).
 pub fn strip_controls(text: &str, lines: bool) -> String {
     let text = if lines {
-        text.replace("\r\n", "\n").replace('\r', "\n")
+        text.replace("\r\n", "\n")
+            .replace(['\r', '\u{2028}', '\u{2029}'], "\n")
     } else {
         text.to_owned()
     };
-    let kept =
-        |c: &char| !is_bidi_control(*c) && (!c.is_control() || (lines && matches!(c, '\n' | '\t')));
+    let kept = |c: &char| {
+        !is_bidi_control(*c)
+            && !matches!(c, '\u{2028}' | '\u{2029}')
+            && (!c.is_control() || (lines && matches!(c, '\n' | '\t')))
+    };
     text.chars().filter(kept).collect()
 }
 
@@ -187,7 +190,7 @@ pub fn strip_controls(text: &str, lines: bool) -> String {
 /// and bidi control characters left out.
 pub fn one_line(text: &str) -> String {
     let flat = (text.chars()).map(|c| {
-        if matches!(c, '\n' | '\r' | '\t') {
+        if matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') {
             ' '
         } else {
             c

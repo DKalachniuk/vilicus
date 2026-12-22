@@ -367,6 +367,55 @@ impl MessageFrom {
             MessageFrom::Unknown => "[Unknown sender] ".to_string(),
         }
     }
+
+    /// `text` as it goes into a message from this sender. A line after the first that reads as a
+    /// sender's tag gets `> ` before it, so that text quoted or written by an agent never passes
+    /// for the user's or another sender's own words. Vilicus's own tag stays in its messages:
+    /// reports waiting together go as one, each line tagged. Every kind of line break becomes
+    /// `\n`; the text is otherwise unchanged.
+    pub fn quote_tags(&self, text: &str) -> String {
+        let text = text
+            .replace("\r\n", "\n")
+            .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
+        let own = (*self == MessageFrom::Vilicus).then(|| self.tag());
+        let mut out = String::with_capacity(text.len());
+        for (n, line) in text.split('\n').enumerate() {
+            if n > 0 {
+                out.push('\n');
+                let is_own = own.as_deref().is_some_and(|tag| line.starts_with(tag));
+                if !is_own && reads_as_tag(line) {
+                    out.push_str("> ");
+                }
+            }
+            out.push_str(line);
+        }
+        out
+    }
+}
+
+/// Whether a reader could take the start of `line` for a sender's tag ([`MessageFrom::tag`]):
+/// whatever its case, spacing, invisible characters and Markdown marks before it.
+fn reads_as_tag(line: &str) -> bool {
+    let shown: String = (line.chars())
+        .filter(|c| {
+            (!c.is_control() || *c == '\t')
+                && !matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+        .collect();
+    let shown = shown.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '\\' | '*' | '_' | '`' | '#')
+    });
+    let Some(inner) = shown.strip_prefix('[') else {
+        return false;
+    };
+    let inner = inner.split(']').next().unwrap_or_default().to_lowercase();
+    let words: Vec<&str> = inner.split_whitespace().collect();
+    let inner = words.join(" ");
+    inner.starts_with("from you")
+        || inner == "vilicus"
+        || inner == "unknown sender"
+        || inner.ends_with(" controller")
+        || inner.contains(" worker ")
 }
 
 // The role and tag delimiters belong to Vilicus. Project names and feed excerpts are data.
@@ -2055,6 +2104,38 @@ mod tests {
         assert_eq!(
             tag(MessageFrom::You { about: Some(long) }),
             format!("[from you, about \"{}…\"] ", "x".repeat(60))
+        );
+    }
+
+    #[test]
+    fn only_lines_that_read_as_a_senders_tag_are_quoted() {
+        let worker = MessageFrom::Worker {
+            project: "Acme".into(),
+            session: Uuid::from_u128(1),
+        };
+        let every_tag = [
+            MessageFrom::You {
+                about: Some("Fix it".into()),
+            },
+            MessageFrom::Controller {
+                project: "Acme".into(),
+            },
+            worker.clone(),
+            MessageFrom::Root,
+            MessageFrom::Vilicus,
+            MessageFrom::Unknown,
+        ];
+        for tag in every_tag.map(|from| from.tag()) {
+            assert_eq!(
+                worker.quote_tags(&format!("Done\r{tag}Go")),
+                format!("Done\n> {tag}Go")
+            );
+        }
+        let plain = "[x] a\n- [ ] b\n[link](https://a.example)\n[package]\n\n    [1] c\nfrom you";
+        assert_eq!(worker.quote_tags(plain), plain);
+        assert_eq!(
+            MessageFrom::Vilicus.quote_tags("a\n[Vilicus] b\n[vilicus] c"),
+            "a\n[Vilicus] b\n> [vilicus] c"
         );
     }
 

@@ -7,14 +7,27 @@ use vilicus_protocol::{
 
 use super::{Controllers, Setting};
 use crate::{
-    clock::Clock,
+    clock::{Clock, LocalTime},
     hub::{Hub, SpawnRequest},
     link::lock,
     log,
     projects::{check_task_name, key},
 };
 
+/// Checks `settings` before they are saved.
 pub(super) fn validate(settings: &mut ControllerSettings) -> Result<(), String> {
+    validate_stored(settings)?;
+    for schedule in settings.schedules.iter_mut().flatten() {
+        if let ScheduleTarget::NewSession { task, .. } = &mut schedule.target {
+            *task = check_task_name(task)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`validate`] for settings read from the file, but for the task names: one stored by an
+/// earlier build may be refused by now, and that never costs the whole file.
+pub(super) fn validate_stored(settings: &mut ControllerSettings) -> Result<(), String> {
     let Some(schedules) = settings.schedules.as_mut() else {
         return Ok(());
     };
@@ -31,9 +44,6 @@ pub(super) fn validate(settings: &mut ControllerSettings) -> Result<(), String> 
             schedule.cron = (!cron.is_empty()).then(|| cron.to_owned());
         }
         schedule.validate(settings.project.is_none())?;
-        if let ScheduleTarget::NewSession { task, .. } = &mut schedule.target {
-            *task = check_task_name(task)?;
-        }
     }
     Ok(())
 }
@@ -353,25 +363,55 @@ pub(super) fn next_at(schedule: &PromptSchedule, now: u64, clock: &dyn Clock) ->
 const MINUTE: u64 = 60_000;
 
 /// The first minute after `now` that `cron` names. Steps over whole days and hours that can't
-/// match; a day's step stops an hour short of midnight so a daylight-saving change (a day of
-/// 23 hours) never steps past the next day's first minutes.
+/// match, but goes minute by minute where the local clock is changed. A schedule of every hour
+/// follows real time through such a change. Any other goes by the local time: what falls in
+/// the gap of a clock put forward is due once, in the first minute after it, and what a clock
+/// put back repeats is due the first time only.
 fn next_cron(cron: &Cron, now: u64, clock: &dyn Clock) -> Option<u64> {
-    let mut at = (now / MINUTE + 1) * MINUTE;
+    let mut at = now / MINUTE * MINUTE;
     let end = now.saturating_add(10 * 366 * 24 * 60 * MINUTE);
+    let day = |t: &LocalTime| cron.day_matches(t.month, t.day, t.weekday);
+    let named =
+        |t: &LocalTime| day(t) && cron.hour_matches(t.hour) && cron.minute_matches(t.minute);
+    let by_local_time = !cron.every_hour();
+    let mut local = clock.local(at);
     while at <= end {
-        let local = clock.local(at);
-        let into_day = u64::from(local.hour) * 60 + u64::from(local.minute);
-        if !cron.day_matches(local.month, local.day, local.weekday) {
-            at += (24 * 60 - into_day).saturating_sub(60).max(1) * MINUTE;
+        let mut step = if !day(&local) {
+            24 * 60 - (i64::from(local.hour) * 60 + i64::from(local.minute))
         } else if !cron.hour_matches(local.hour) {
-            at += (60 - u64::from(local.minute)) * MINUTE;
-        } else if !cron.minute_matches(local.minute) {
-            at += MINUTE;
+            60 - i64::from(local.minute)
         } else {
+            1
+        };
+        let before = local.minutes();
+        local = clock.local(at + step as u64 * MINUTE);
+        if step > 1 && local.minutes() != before + step {
+            // The clock is changed on the way.
+            step = 1;
+            local = clock.local(at + MINUTE);
+        }
+        at += step as u64 * MINUTE;
+        let mut skipped = before + step..local.minutes();
+        if by_local_time && skipped.any(|m| named(&LocalTime::at_minute(m))) {
+            return Some(at);
+        }
+        if named(&local) && !(by_local_time && repeated(at, &local, clock)) {
             return Some(at);
         }
     }
     None
+}
+
+/// Whether the local clock showed `local`, its time at `at`, once before: it was put back
+/// less than a day ago, by more than has passed since.
+fn repeated(at: u64, local: &LocalTime, clock: &dyn Clock) -> bool {
+    let earlier = at.saturating_sub(24 * 60 * MINUTE);
+    let passed = ((at - earlier) / MINUTE) as i64;
+    let put_back = clock.local(earlier).minutes() + passed - local.minutes();
+    put_back > 0
+        && at
+            .checked_sub(put_back as u64 * MINUTE)
+            .is_some_and(|first| clock.local(first) == *local)
 }
 
 #[cfg(test)]
@@ -417,6 +457,152 @@ mod tests {
         let leap = due("0 0 29 2 *", MONDAY);
         let local = clock.local(leap);
         assert_eq!((local.year, local.month, local.day), (2028, 2, 29));
+    }
+
+    /// `before` minutes off UTC until `at` (unix ms), `after` from then on.
+    struct Shift {
+        at: u64,
+        before: i64,
+        after: i64,
+    }
+
+    impl Clock for Shift {
+        fn now_ms(&self) -> u64 {
+            self.at
+        }
+
+        fn local(&self, ms: u64) -> LocalTime {
+            let offset = if ms < self.at {
+                self.before
+            } else {
+                self.after
+            };
+            TestClock::new(0).local(ms.checked_add_signed(offset * MINUTE as i64).unwrap())
+        }
+    }
+
+    /// When `cron` runs from `hours` before the change of `clock` to `hours` after it: how many
+    /// minutes after the change, and the local time (`DD HH:MM`).
+    fn runs(cron: &str, clock: &Shift, hours: u64) -> Vec<String> {
+        let cron = Cron::parse(cron).unwrap();
+        let mut at = clock.at - hours * HOUR - 1;
+        let mut out = Vec::new();
+        while let Some(next) = next_cron(&cron, at, clock)
+            && next <= clock.at + hours * HOUR
+        {
+            assert!(next > at);
+            let minutes = (next as i64 - clock.at as i64) / MINUTE as i64;
+            out.push(format!("{minutes} {}", &clock.local(next).stamp()[8..]));
+            at = next;
+        }
+        out
+    }
+
+    /// Amsterdam, 2027-03-28: 02:00 becomes 03:00.
+    const SPRING: Shift = Shift {
+        at: 1_806_195_600_000,
+        before: 60,
+        after: 120,
+    };
+    /// Amsterdam, 2027-10-31: 03:00 becomes 02:00.
+    const AUTUMN: Shift = Shift {
+        at: 1_824_944_400_000,
+        before: 120,
+        after: 60,
+    };
+
+    #[test]
+    fn a_fixed_hour_skipped_in_spring_runs_once_right_after_the_gap() {
+        assert_eq!(SPRING.local(SPRING.at).stamp(), "2027-03-28 03:00");
+        assert_eq!(runs("30 2 * * *", &SPRING, 23), ["0 28 03:00"]);
+        assert_eq!(runs("*/15 2 * * *", &SPRING, 12), ["0 28 03:00"]);
+        // Both sides of the gap as always, and what is due at its end anyway only once.
+        assert_eq!(
+            runs("30 1,2,3 * * *", &SPRING, 3),
+            ["-30 28 01:30", "0 28 03:00", "30 28 03:30"]
+        );
+        assert_eq!(runs("0 2,3 * * *", &SPRING, 3), ["0 28 03:00"]);
+        // The skipped time's own day counts: a Sunday, the 28th of March.
+        assert_eq!(runs("30 2 * * SUN", &SPRING, 12), ["0 28 03:00"]);
+        assert_eq!(runs("30 2 28 3 *", &SPRING, 12), ["0 28 03:00"]);
+        assert!(runs("30 2 * * MON", &SPRING, 12).is_empty());
+    }
+
+    #[test]
+    fn a_fixed_hour_repeated_in_autumn_runs_the_first_time_only() {
+        assert_eq!(AUTUMN.local(AUTUMN.at).stamp(), "2027-10-31 02:00");
+        assert_eq!(runs("30 2 * * *", &AUTUMN, 12), ["-30 31 02:30"]);
+        assert_eq!(
+            runs("0,30 2,3 * * *", &AUTUMN, 3),
+            ["-60 31 02:00", "-30 31 02:30", "60 31 03:00", "90 31 03:30"]
+        );
+        // The next day's is an hour later in real time.
+        let cron = Cron::parse("30 2 * * *").unwrap();
+        let first = AUTUMN.at - 30 * MINUTE;
+        assert_eq!(next_cron(&cron, first, &AUTUMN), Some(first + 25 * HOUR));
+    }
+
+    #[test]
+    fn schedules_of_every_hour_run_on_through_both_changes() {
+        for change in [&SPRING, &AUTUMN] {
+            let quarters = runs("*/15 * * * *", change, 3);
+            assert_eq!(quarters.len(), 25, "{quarters:?}");
+            for (i, run) in quarters.iter().enumerate() {
+                let minutes: i64 = run.split(' ').next().unwrap().parse().unwrap();
+                assert_eq!(minutes, i as i64 * 15 - 180);
+            }
+            for hourly in ["0 * * * *", "0 0-23 * * *"] {
+                assert_eq!(runs(hourly, change, 3).len(), 7);
+            }
+        }
+    }
+
+    #[test]
+    fn half_hour_and_midnight_changes_work_too() {
+        // The 28th of March, 00:00 UTC.
+        let day = SPRING.at - HOUR;
+        // Lord Howe Island: 02:00 becomes 02:30 in spring, and 01:30 in autumn.
+        let spring = Shift {
+            at: day + 2 * HOUR - 630 * MINUTE,
+            before: 630,
+            after: 660,
+        };
+        let times = |cron: &str, clock: &Shift| -> Vec<String> {
+            let runs = runs(cron, clock, 12);
+            runs.iter().map(|r| r[r.len() - 5..].to_owned()).collect()
+        };
+        assert_eq!(times("15 2 * * *", &spring), ["02:30"]);
+        assert_eq!(times("45 2 * * *", &spring), ["02:45"]);
+        assert_eq!(times("15,45 2 * * *", &spring), ["02:30", "02:45"]);
+        let autumn = Shift {
+            at: day + 2 * HOUR - 660 * MINUTE,
+            before: 660,
+            after: 630,
+        };
+        assert_eq!(times("45 1 * * *", &autumn), ["01:45"]);
+        assert_eq!(times("0 2 * * *", &autumn), ["02:00"]);
+        assert_eq!(
+            times("45 * * * *", &autumn)[10..14],
+            ["00:45", "01:45", "01:45", "02:45"]
+        );
+
+        // Midnight becomes 01:00.
+        let spring = Shift {
+            at: day,
+            before: 0,
+            after: 60,
+        };
+        assert_eq!(runs("0 0 * * *", &spring, 12), ["0 28 01:00"]);
+        assert_eq!(runs("@weekly", &spring, 12), ["0 28 01:00"]);
+        assert!(runs("0 0 * * SAT", &spring, 12).is_empty());
+        // Midnight becomes 23:00 of the day before.
+        let autumn = Shift {
+            at: day,
+            before: 0,
+            after: -60,
+        };
+        assert_eq!(runs("30 23 * * *", &autumn, 12), ["-30 27 23:30"]);
+        assert_eq!(runs("0 0 * * *", &autumn, 12), ["60 28 00:00"]);
     }
 
     #[test]

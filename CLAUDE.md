@@ -421,9 +421,19 @@ release build of the app takes ~1 min (ARM64 native).
     ignores the claim and keeps running it; a machine starting up runs its controllers until
     its links bring the claim.
   - **Renaming a project** whose controller is on here is refused (`Turn its controller off
-    first`): its settings, claim and session are kept by name.
+    first`), but for a change of case: its claim and session go by the name's key. Off, its row in
+    `controllers.toml` moves with it (`Controllers::rename`, run from `Projects::store_with` just
+    before `projects.toml` is written, and undone if that fails). A row already under the new
+    name takes the old one. Claims aren't touched: an off setting claims nothing.
   - **Folder trust:** `--dangerously-skip-permissions` does not skip Claude Code's folder-trust
     question; a session sits at it and shows as stuck at start (60 s).
+  - **Senders' tags in messages:** an agent trusts a message by its tag, so no other text may
+    look like one. `check_name` drops control and bidi control characters and line separators
+    from project and task names; names stored before that are looked up as they are
+    (`projects::known_name`) and still load. `Hub::queue` and a first prompt pass everything but
+    the user's own text through `MessageFrom::quote_tags`, which puts `> ` before a later line
+    that reads as a sender's tag. `vilicus mcp`'s reports are one line each (`one_line`): names
+    also come from older helpers.
   - **Reserved task names:** `Controller` and `Root controller` (`projects::check_task_name`);
     only the controllers' own spawns may use them.
   - **Cron schedules:** `PromptSchedule.cron` (parser in `vilicus_protocol::cron`, matched against
@@ -432,8 +442,19 @@ release build of the app takes ~1 min (ARM64 native).
     cron to them (`sets_cron`), and MCP stores 1440 minutes as the fallback. Windows that didn't
     announce `cron_schedules` drop the field when saving a whole list: `server::keep_cron` puts
     the stored expression back. A patch's empty `cron` clears it.
+  - **Cron and daylight saving** (`scheduler::next_cron`): an expression that names every hour
+    follows real time; any other goes by the local time (a skipped time is due right after the
+    gap, a repeated one the first time only).
+  - **Worker repeats** (`set_task_repeat`) belong to the project's controller, not to the session
+    that set them: `Record::repeat_if_due` sends one for whichever session runs the project's
+    controller here now, and nothing while none does. `TaskRepeat.controller` is kept for older
+    builds, which send only for that session.
   - **Workers and schedules:** worker sessions have the scheduler MCP tools for the root
     controller on their machine (default) and their own project's controller (`project`).
+    `vilicus mcp` keeps their children's normal permissions there too (`worker_permissions`):
+    a worker's new schedule never skips permissions, and it changes the prompt or target of one
+    that does only by turning skipping off in the same call. The helper can't tell a worker's
+    request from a controller's, so the rule is the MCP server's.
   - **`vilicus mcp`:** dispatched before everything else in `main.rs`; writes only JSON-RPC to
     stdout (logs go to stderr); reads `helper.toml` and never creates it; takes no per-user named
     object.

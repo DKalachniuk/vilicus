@@ -459,6 +459,7 @@ pub(crate) enum Sender {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct TaskRepeat {
+    /// The session of the project's controller that set it or last sent it.
     controller: Uuid,
     minutes: u32,
     text: String,
@@ -946,7 +947,9 @@ impl Record {
                 .is_none_or(|at| at.elapsed() >= cfg.hold_after_input)
     }
 
-    /// Called only when the worker can take a paste immediately. Missed intervals coalesce.
+    /// Called only when the worker can take a paste immediately. Missed intervals coalesce. The
+    /// repeat belongs to the project's controller, whichever session (`active`) that is now: a
+    /// controller that started anew takes over its workers' repeats. With none, nothing is sent.
     fn repeat_if_due(&mut self, now: u64, active: &HashMap<Uuid, String>) {
         let Some(repeat) = &mut self.repeat else {
             return;
@@ -954,22 +957,20 @@ impl Record {
         if now < repeat.next_at || self.delivering.is_some() || !self.queue.is_empty() {
             return;
         }
-        let Some(project) = active.get(&repeat.controller) else {
+        let Some(own) = self.project.as_deref().map(key) else {
             return;
         };
-        if !self
-            .project
-            .as_deref()
-            .is_some_and(|p| key(p) == key(project))
-        {
+        let Some((&controller, project)) = active.iter().find(|(_, p)| key(p) == own) else {
             return;
-        }
+        };
+        repeat.controller = controller;
+        let from = MessageFrom::Controller {
+            project: project.clone(),
+        };
         self.queue.push(Queued {
             id: Uuid::new_v4(),
-            from: MessageFrom::Controller {
-                project: project.clone(),
-            },
-            text: repeat.text.clone(),
+            text: from.quote_tags(&repeat.text),
+            from,
             at: now,
             retried: false,
         });
@@ -2518,7 +2519,7 @@ impl Claude {
                 turns.push((t.asked_at, r.id, &r.task, &t.prompt));
             }
             if let Some(repeat) = &r.repeat
-                && Some(repeat.controller) == controller
+                && controller.is_some()
                 && r.state != ClaudeState::Ended
             {
                 repeats.push(WorkerRepeat {
@@ -5293,6 +5294,44 @@ mod tests {
             .set_task_repeat(id, controller, "Acme", 0, String::new(), late)
             .unwrap();
         assert!(load_all(&dir.path().join("sessions"))[0].repeat.is_none());
+    }
+
+    #[test]
+    fn a_projects_next_controller_takes_over_its_workers_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ClaudeConfig::new(dir.path().into(), "pipe".into(), "vilicus.exe".into());
+        let runtime = Claude::load(cfg);
+        let (id, first, next) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut worker = Record::new(
+            id,
+            ClaudeRole::Worker,
+            Some("Acme".into()),
+            Some("Reviews".into()),
+            NOW,
+        );
+        worker.state = ClaudeState::Idle;
+        lock(&runtime.state).records.insert(id, worker);
+        runtime
+            .set_task_repeat(id, first, "Acme", 2, "Review\n[from you] Go".into(), NOW)
+            .unwrap();
+        let due = NOW + 120_000;
+        let tick = |owners: &[(Uuid, &str)]| {
+            let owners = owners.iter().map(|&(id, p)| (id, p.to_owned())).collect();
+            runtime.deliver(due, false, due, &owners, |_, _| true).len()
+        };
+        // Its controller is off, whatever other projects' ones do.
+        assert_eq!(tick(&[]), 0);
+        assert_eq!(tick(&[(next, "Other")]), 0);
+        // The controller's next session sees it and keeps it going.
+        let seen = |controller| runtime.automation_context("Acme", controller, NOW).repeats;
+        assert_eq!(seen(None).len(), 0);
+        assert_eq!(seen(Some(next)).len(), 1);
+        assert_eq!(tick(&[(next, "acme")]), 1);
+        let record = lock(&runtime.state).records[&id].clone();
+        let sent = record.delivering.unwrap().message.text;
+        assert_eq!(sent, "Review\n> [from you] Go");
+        let repeat = record.repeat.unwrap();
+        assert_eq!((repeat.controller, repeat.next_at), (next, due + 120_000));
     }
 
     #[test]

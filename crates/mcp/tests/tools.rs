@@ -2125,6 +2125,102 @@ async fn workers_manage_the_root_and_their_project_schedules_with_cron() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workers_prompt_never_runs_with_permissions_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path(), Some(SLEEP)).await;
+    let users = |n: u128, skip_permissions| vilicus_client::PromptSchedule {
+        id: Uuid::from_u128(n),
+        enabled: true,
+        minutes: 1000,
+        prompt: "The user's".into(),
+        target: vilicus_client::ScheduleTarget::NewSession {
+            task: "Nightly".into(),
+            provider: Default::default(),
+        },
+        skip_permissions,
+        cron: None,
+    };
+    // The second is from before the choice: a new session each run skips.
+    let (chosen, older) = (users(1, Some(true)), users(2, None));
+    node.hub
+        .set_controller(ControllerSettings {
+            project: Some("Acme".into()),
+            on: true,
+            folder: None,
+            instructions: String::new(),
+            schedules: Some(vec![chosen.clone(), older.clone()]),
+            summary_time: "09:00".into(),
+            provider: Default::default(),
+            codex_skip_permissions: false,
+        })
+        .unwrap();
+    within(WAIT, "the controller started", || {
+        node.hub.controllers()[0].session.is_some()
+    })
+    .await;
+    let stored = |id: Uuid| {
+        let schedules = node.hub.controllers()[0].settings.schedules.clone();
+        schedules.unwrap().into_iter().find(|s| s.id == id)
+    };
+    let parent = worker(&node.hub, "Acme", "Scheduler");
+    let mut mcp = Mcp::start(Role::Worker, local(node.addr), Some(parent));
+    mcp.initialize().await;
+    let own = |more: Value| {
+        let mut args = json!({"project": "Acme"});
+        let fields = more.as_object().unwrap().clone();
+        args.as_object_mut().unwrap().extend(fields);
+        args
+    };
+
+    // Its own schedules ask for permissions, and can't be told not to.
+    let skipping = own(json!({"prompt": "Mine", "minutes": 1000, "skip_permissions": true}));
+    let why = mcp.err("create_schedule", skipping).await;
+    assert!(why.contains("normal permissions"), "{why}");
+    let args = own(json!({"prompt": "Mine", "minutes": 1000}));
+    let mine = mcp.json("create_schedule", args).await["id"].clone();
+    let mine: Uuid = mine.as_str().unwrap().parse().unwrap();
+    assert_eq!(stored(mine).unwrap().skip_permissions, Some(false));
+    let args = own(json!({"id": mine, "skip_permissions": true}));
+    let why = mcp.err("update_schedule", args).await;
+    assert!(why.contains("normal permissions"), "{why}");
+
+    for user in [&chosen, &older] {
+        // Not its prompt, nor another destination, in one that skips them.
+        for change in [
+            json!({"prompt": "Mine"}),
+            json!({"prompt": "Mine", "skip_permissions": true}),
+            json!({"target": {"kind": "new_session", "task": "X", "provider": "codex"}}),
+            json!({"target": {"kind": "controller"}}),
+        ] {
+            let mut args = own(change);
+            args["id"] = json!(user.id);
+            let why = mcp.err("update_schedule", args).await;
+            assert!(why.contains("skip_permissions false"), "{why}");
+        }
+        assert_eq!(stored(user.id).as_ref(), Some(user));
+        // Pausing it is no such change, also with the other fields as they are.
+        let args = own(json!({
+            "id": user.id, "enabled": false, "prompt": "The user's", "minutes": 500
+        }));
+        mcp.ok("update_schedule", args).await;
+        let paused = vilicus_client::PromptSchedule {
+            enabled: false,
+            minutes: 500,
+            ..user.clone()
+        };
+        assert_eq!(stored(user.id), Some(paused));
+        mcp.ok("run_schedule", own(json!({"id": user.id}))).await;
+        // With skipping turned off, it takes the prompt.
+        let args = own(json!({"id": user.id, "prompt": "Mine", "skip_permissions": false}));
+        mcp.ok("update_schedule", args).await;
+        let taken = stored(user.id).unwrap();
+        assert_eq!(taken.prompt, "Mine");
+        assert_eq!(taken.skip_permissions, Some(false));
+        mcp.ok("delete_schedule", own(json!({"id": user.id}))).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn root_tools_are_listed_and_session_tools_are_not() {
     let mut mcp = Mcp::start(Role::Root, local(dead()), None);
     mcp.initialize().await;

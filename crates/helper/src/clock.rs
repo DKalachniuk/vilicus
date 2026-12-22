@@ -49,6 +49,17 @@ impl LocalTime {
     pub fn is_weekday(&self) -> bool {
         (1..=5).contains(&self.weekday)
     }
+
+    /// The calendar's minutes from 1970-01-01 00:00 to this time.
+    pub(crate) fn minutes(&self) -> i64 {
+        let days = days_from_civil(self.year.into(), self.month.into(), self.day.into());
+        (days * 24 + i64::from(self.hour)) * 60 + i64::from(self.minute)
+    }
+
+    /// The time that many [`LocalTime::minutes`] in.
+    pub(crate) fn at_minute(minutes: i64) -> LocalTime {
+        utc(u64::try_from(minutes).unwrap_or(0) * 60_000)
+    }
 }
 
 /// The system's clock, in the time zone Windows is set to.
@@ -175,7 +186,6 @@ fn weekday(days: i64) -> u8 {
 }
 
 /// Days from 1970-01-01 to the civil date (proleptic Gregorian).
-#[cfg_attr(not(windows), allow(dead_code))]
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);

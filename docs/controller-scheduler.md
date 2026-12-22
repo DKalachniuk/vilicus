@@ -44,6 +44,10 @@ Friday) also work. When both day of month and day of week are restricted, a day 
 runs. A missed time runs once when the helper resumes, like a missed interval. Cron schedules
 need an updated helper; the app and MCP refuse them for older ones.
 
+When the clocks change, a schedule that names its hours goes by the local time: a time skipped in
+spring runs once, right after the change, and one that comes twice in autumn runs the first time
+only. A schedule for every hour, such as `*/15 * * * *`, keeps its pace through both changes.
+
 Select a saved schedule and click **Run now** to request a single pass, even with **Enabled**
 cleared. The controller must be on and controllers must be resumed. A busy destination holds
 the request until it is ready. Repeated requests while pending coalesce. An early manual run
@@ -59,6 +63,11 @@ passes its project's name as `project`. For example, call `create_schedule` with
 `{"cron":"0 9 * * 1-5","prompt":"Summarize overnight alerts"}` to run at 09:00 on weekdays,
 then call `run_schedule` with the returned `id`. Use `update_schedule` with the ID and just the
 fields you want to change; an empty `cron` goes back to the interval.
+
+Schedules a controller creates skip permission prompts unless it passes `skip_permissions`
+`false`. A worker's never do, like the child sessions it starts: the schedules it creates have
+normal permissions. It can run, pause, retime and delete a schedule of yours that skips
+permissions, but changes its prompt or destination only if the same call turns skipping off.
 
 ## Project automations
 
