@@ -853,6 +853,16 @@ async fn change(
     blocking(move || hub.network_mut(f)).await
 }
 
+/// Ends the streams of a link when dropped: also when the task running the link is aborted
+/// (`follow` does so once its member is gone), so that whoever holds one never waits for good.
+struct EndStreams(Arc<Streams>);
+
+impl Drop for EndStreams {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 /// What a member that sent `members` is told first: that the members among them that left
 /// this network did (it may have been away), except about itself.
 fn stale_news(hub: &Hub, peer: Uuid, members: &[MemberInfo]) -> Vec<PeerMsg> {
@@ -909,6 +919,7 @@ async fn run_session(
         close(ws, Vec::new()).await;
         return false;
     };
+    let carried = EndStreams(Arc::clone(&streams));
     let started = if initiator == me.id { "here" } else { "there" };
     log::line(format!("link with {name} {via}: up (started {started})"));
     for msg in greet {
@@ -936,7 +947,7 @@ async fn run_session(
         _ = stop.recv() => {}
     }
     // Every stream it carried ends with it.
-    streams.end();
+    drop(carried);
     drop(registration);
     log::line(format!("link with {name} {via}: down"));
     if let Ok(ws) = sink.reunite(stream) {
