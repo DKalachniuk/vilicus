@@ -2,7 +2,10 @@
 
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -73,6 +76,8 @@ pub fn runtime_dir() -> io::Result<PathBuf> {
 
 pub struct Process {
     pub parent: u32,
+    /// The process session: its leader's pid.
+    pub session: u32,
     pub started: u64,
     pub state: u8,
 }
@@ -85,8 +90,46 @@ pub fn process(pid: u32) -> Option<Process> {
     Some(Process {
         state: *fields.next()?.as_bytes().first()?,
         parent: fields.next()?.parse().ok()?,
-        started: fields.nth(17)?.parse().ok()?,
+        session: fields.nth(1)?.parse().ok()?,
+        started: fields.nth(15)?.parse().ok()?,
     })
+}
+
+/// The running processes of process session `session` except its leader: pid and start time.
+pub fn session_members(session: u32) -> Vec<(u32, u64)> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let pids = entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
+    pids.filter(|pid| *pid != session)
+        .filter_map(|pid| Some((pid, process(pid)?)))
+        .filter(|(_, p)| p.session == session && !matches!(p.state, b'Z' | b'X'))
+        .map(|(pid, p)| (pid, p.started))
+        .collect()
+}
+
+/// Kills process `pid`, started at `started`, if it is still that one, in `session`.
+pub fn kill_member(session: u32, pid: u32, started: u64) {
+    // SAFETY: a plain call; without a signal it only opens the process.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    let Some(fd) = i32::try_from(fd).ok().filter(|fd| *fd >= 0) else {
+        return;
+    };
+    // SAFETY: just opened, and owned by nothing else.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // Checked after opening: whatever gets the pid later, `fd` stays this process.
+    if process(pid).is_some_and(|p| p.session == session && p.started == started) {
+        // SAFETY: `fd` is a valid pidfd, and a null siginfo is allowed.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+    }
 }
 
 #[cfg(test)]
