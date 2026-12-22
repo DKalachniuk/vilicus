@@ -82,24 +82,11 @@ function takeLegacyCode() {
   }
 }
 
-async function authenticate(code) {
-  const enrollment = await gatewayClient.enroll(code);
-  return (
-    enrollment ||
-    (await fetch("/api/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code }),
-      signal: AbortSignal.timeout(8000),
-    }))
-  );
-}
-
 async function login(code) {
   paired = false;
   el("pairForm").querySelector("button").disabled = true;
   try {
-    const r = await authenticate(code.trim());
+    const r = await gatewayClient.enroll(code.trim());
     if (!r.ok)
       throw Error(
         r.status === 401
@@ -719,7 +706,7 @@ async function start() {
   const last = recalled("lastSession");
   if (!location.hash && last && /^[a-f0-9-]{36}$/i.test(last))
     history.replaceState(null, "", "/#session/" + last);
-  if (legacyCode) await authenticate(legacyCode).catch(() => {});
+  if (legacyCode) await gatewayClient.enroll(legacyCode).catch(() => {});
   return refresh();
 }
 void start();

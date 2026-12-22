@@ -64,9 +64,16 @@ The readiness check confirms the backup accepted the phone's key over HTTPS.
 The browser remembers a verified backup for up to 24 hours after its last successful
 check, including across reloads while that computer is asleep. Updated gateways
 tell the browser when a member leaves or disables Web UI so it can forget that backup sooner.
-If the current gateway goes
-offline, the phone can open that same bookmark from its cached UI, reconnect through another
-member, and reattach to the session. The machine hosting the session must still be running.
+If the current gateway goes offline, the phone can open that same bookmark from its cached UI,
+reconnect through another member, and reattach to the session. The machine hosting the session
+must still be running.
+
+On slow connections the phone allows up to 12 seconds for pairing, a session list refresh
+or a terminal authentication request. If the current gateway takes longer than two seconds
+to return the session list, the phone also asks backups and uses the first successful result.
+An immediate failure starts those requests right away. Pairing codes and terminal input
+are never sent to multiple gateways by this retry logic.
+
 Unsent drafts are saved on this browser. Check the terminal after an interrupted send before
 sending again. Clearing this site's browser data removes the offline UI, drafts and pairing.
 
