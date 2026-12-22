@@ -51,7 +51,7 @@ pub async fn tls(dir: &Path, listen: SocketAddr) -> Result<(RustlsConfig, String
 // Keep this marker stable so a gateway update can change the card layout independently.
 const CODE_MARKER: &str = "<span id=\"pairing-code\"><code>";
 
-fn card_code(html: &str) -> Option<&str> {
+pub fn card_code(html: &str) -> Option<&str> {
     let (_, after) = html
         .split_once(CODE_MARKER)
         .or_else(|| html.split_once("and enter <code>"))?;
