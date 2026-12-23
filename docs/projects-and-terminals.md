@@ -135,6 +135,10 @@ See [Restoring work after a restart](workspace-restore.md) for session recovery.
   full path first, then Ctrl+click inside the highlight. Downloads start immediately. Relative
   paths use the session’s last recorded directory or its launch directory. If the file can’t
   be opened there, enter the source folder and choose **Retry**.
+- **Ctrl+Shift+click a file path** to copy its full path. A note beside the pointer shows the path
+  that was copied. Relative paths are looked up in the same folders, then in the one the session
+  started in. If there is no such file, the note says so and the clipboard keeps what it had. A
+  `:line` ending isn't copied. For a session on another computer it is the path on that computer.
 - From a connected network member, the desktop saves the copy in
   `Downloads/Vilicus/<project>/<task>/`. Existing copies get a numbered sibling. Transfers
   lasting over 400 ms show progress and **Cancel** at the bottom right, including after switching

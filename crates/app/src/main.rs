@@ -13,6 +13,7 @@ mod feed_view;
 mod header;
 mod minimized;
 mod onboarding;
+mod path_copy;
 mod performance;
 mod privacy;
 mod project_form;
