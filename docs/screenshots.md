@@ -38,5 +38,27 @@ They use only throwaway data: no real profile, machine name, pairing or phone.
    browser, then close the gateway, the browser and the test window and delete the temporary
    folders.
 
-This shows the real pairing and handoff flow, but not a real phone's browser: check iOS Safari
+The steps above show the real pairing and handoff flow, but not a real phone's browser: check iOS Safari
 and Android Chrome by hand (see [platforms](platforms.md)).
+
+## Remaking the demo GIF
+
+`assets/screenshots/demo.gif` uses the same disposable desktop, gateway and phone. Its agents are
+a scripted stand-in, `crates/helper/examples/demo_agent.rs`, which says so on its first line and
+runs Vilicus's hooks, so the states in the sidebar, the feed and the phone are the app's own.
+
+1. Run `cargo build --locked -p vilicus-helper --example demo_agent` and copy
+   `target\debug\examples\demo_agent.exe` to a scratch folder as `claude.exe`.
+2. Create the "Mobile app" and "Web shop" projects in scratch folders. Put that scratch folder first
+   on each project's PATH with **Load direnv** and an `.envrc` (`PATH_add <folder>`). Setting PATH
+   before starting Vilicus isn't enough: sessions take theirs from the registry.
+3. Start Claude tasks with these **Arguments** and any first prompt: "Release notes"
+   (`--demo notes`), "Login screen" (`--demo login`), "Search page" (`--demo search`) and last
+   "Checkout bug" (`--demo checkout`). A real `claude` refuses `--demo` and exits, so a wrong
+   PATH shows at once.
+4. Record "Checkout bug" turning amber, the phone opening it, `yes` and **Send**, and the desktop
+   showing it finish. Crop to the top 620 pixels of a 1040×770 window. Keep the agent's first line
+   in view and the file under 2 MB.
+
+`assets/social-preview.png` (1280×640) is the card shown for links to the repository. After
+changing it, upload it under **Settings → General → Social preview** on GitHub.
