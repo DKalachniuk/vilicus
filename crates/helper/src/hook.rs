@@ -118,6 +118,18 @@ pub fn run_codex_hook(stdin: impl Read + Send + 'static, env: HookEnv) -> serde_
     forward(stdin, env, Duration::from_secs(1), Some(shell)).unwrap_or(neutral)
 }
 
+/// The Codex CLI below `shell`, found from the shell down. Codex runs its hooks through
+/// PowerShell, which doesn't wait for a windowed program: it can be gone before its hook looks,
+/// and then nothing leads from the hook up to Codex.
+fn cli_below(shell: u32) -> Option<(u32, u64)> {
+    let created = process_created(shell)?;
+    // A later process with the shell's id is another one.
+    if created > process_created(std::process::id())? {
+        return None;
+    }
+    codex_process((shell, created))
+}
+
 fn forward(
     stdin: impl Read + Send + 'static,
     env: HookEnv,
@@ -135,7 +147,8 @@ fn forward(
     };
     let mut response = None;
     let (pid, created) = if let Some(shell) = codex_shell {
-        let process = ancestor_process(Some(shell)).or_else(|| {
+        let found = ancestor_process(Some(shell)).or_else(|| cli_below(shell));
+        let process = found.or_else(|| {
             env.trace("codex_process_unresolved", None);
             None
         })?;

@@ -533,6 +533,9 @@ pub(crate) struct Record {
     /// Throttle rollout reads when Codex has an idle composer and an outstanding turn.
     #[serde(skip)]
     last_rollout_check: Option<Instant>,
+    /// Throttle transcript reads while a Claude turn is open.
+    #[serde(skip)]
+    last_transcript_check: Option<Instant>,
 }
 
 impl Record {
@@ -575,6 +578,7 @@ impl Record {
             applied: Vec::new(),
             window_input: None,
             last_rollout_check: None,
+            last_transcript_check: None,
         }
     }
 
@@ -2076,8 +2080,83 @@ impl Claude {
     }
 
     /// One tick: the events spooled meanwhile (by a hook that found the pipe busy), then every
-    /// record's stuck check. What changed, by session; nothing after `stop`.
+    /// record's stuck check, then the turns the user interrupted. What changed, by session;
+    /// nothing after `stop`.
     pub fn tick(&self, now: u64) -> Vec<(Uuid, Applied)> {
+        let mut changed = self.tick_records(now);
+        changed.extend(self.end_interrupted_turns(now));
+        changed
+    }
+
+    /// Ends the Claude turns the user interrupted: Claude Code runs no hook then, it only notes
+    /// it in the transcript.
+    fn end_interrupted_turns(&self, now: u64) -> Vec<(Uuid, Applied)> {
+        /// When the open turn of a working (or waiting) Claude session was asked.
+        fn open_since(record: &Record) -> Option<u64> {
+            let turn = record.turns.last()?;
+            (record.provider == AgentProvider::Claude
+                && matches!(record.state, ClaudeState::Working | ClaudeState::Waiting)
+                && turn.answered_at.is_none())
+            .then_some(turn.asked_at)
+        }
+        let open: Vec<_> = {
+            let mut state = lock(&self.state);
+            if state.stopped {
+                return Vec::new();
+            }
+            (state.records.values_mut())
+                .filter_map(|record| {
+                    let since = open_since(record)?;
+                    if record.transcript.is_empty()
+                        || record
+                            .last_transcript_check
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+                    {
+                        return None;
+                    }
+                    record.last_transcript_check = Some(Instant::now());
+                    Some((record.id, record.transcript.clone(), since))
+                })
+                .collect()
+        };
+        let mut changed = Vec::new();
+        for (id, transcript, since) in open {
+            if !interrupted_since(Path::new(&transcript), since) {
+                continue;
+            }
+            // A Stop or a new prompt can arrive while the transcript is read.
+            let mut state = lock(&self.state);
+            if state.stopped {
+                break;
+            }
+            let Some(record) = state.records.get_mut(&id) else {
+                continue;
+            };
+            if open_since(record) != Some(since) || record.transcript != transcript {
+                continue;
+            }
+            let effects = record.apply(Uuid::new_v4(), &HookEvent::Interrupted, now);
+            record.prune(now, self.cfg.keep);
+            persist(&self.cfg.records_dir(record.provider), record);
+            crate::diagnostics::record(
+                &self.cfg.diagnostics_dir(),
+                id,
+                "claude_transcript_interrupted_turn",
+                None,
+                Some(record.state),
+            );
+            changed.push((
+                id,
+                Applied {
+                    effects,
+                    watch: None,
+                },
+            ));
+        }
+        changed
+    }
+
+    fn tick_records(&self, now: u64) -> Vec<(Uuid, Applied)> {
         let mut state = lock(&self.state);
         if state.stopped {
             return Vec::new();
@@ -2888,6 +2967,51 @@ impl State {
         persist(&cfg.records_dir(record.provider), record);
         Some(Applied { effects, watch })
     }
+}
+
+/// Whether the last thing in the main conversation of Claude Code's `transcript` is the user's
+/// interruption, at `since` (unix milliseconds) or later. What Claude Code notes for itself
+/// after it (the mode, the title) doesn't count, nor does a line still being written.
+fn interrupted_since(transcript: &Path, since: u64) -> bool {
+    interruption(transcript).is_some_and(|at| at >= since)
+}
+
+/// When the user interrupted Claude, if nothing followed in the main conversation.
+fn interruption(transcript: &Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 64 * 1024;
+    // Never wait on a pipe or a device.
+    if !fs::metadata(transcript).ok()?.is_file() {
+        return None;
+    }
+    let mut file = fs::File::open(transcript).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL).read_to_end(&mut bytes).ok()?;
+    let whole = bytes.iter().rposition(|b| *b == b'\n')?;
+    for line in bytes[..whole].rsplit(|b| *b == b'\n') {
+        // Only the tail's first line can be cut off: the conversation goes on before it.
+        let entry: serde_json::Value = serde_json::from_slice(line).ok()?;
+        let kind = entry["type"].as_str().unwrap_or_default();
+        if !matches!(kind, "user" | "assistant") || entry["isSidechain"] == true {
+            continue;
+        }
+        let interrupted = kind == "user"
+            && (entry["message"]["content"].as_array()?.iter()).any(|part| {
+                part["type"] == "text"
+                    && matches!(
+                        part["text"].as_str(),
+                        Some(
+                            "[Request interrupted by user]"
+                                | "[Request interrupted by user for tool use]"
+                        )
+                    )
+            });
+        return (interrupted.then(|| entry["timestamp"].as_str()).flatten())
+            .and_then(crate::clock::parse_utc);
+    }
+    None
 }
 
 /// `<dir>\<id>.json`.
@@ -3730,6 +3854,124 @@ mod tests {
             deliveries[0].write,
             Some((record.queue[0].id, Write::Paste(paste(&record.queue[0]))))
         );
+    }
+
+    /// Transcript lines as Claude Code 2.1.355 writes them.
+    fn transcript_line(kind: &str, content: serde_json::Value, at: &str) -> String {
+        serde_json::json!({"parentUuid":"p","isSidechain":false,"type":kind,
+            "message":{"role":kind,"content":content},"timestamp":at})
+        .to_string()
+    }
+
+    #[test]
+    fn an_interruption_counts_only_as_the_conversations_latest_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let text = |text: &str| serde_json::json!([{"type":"text","text":text}]);
+        let at = "2026-12-23T00:01:45.574Z";
+        let ms = crate::clock::parse_utc(at).unwrap();
+        let esc = transcript_line("user", text("[Request interrupted by user]"), at);
+        let tool = transcript_line(
+            "user",
+            text("[Request interrupted by user for tool use]"),
+            at,
+        );
+        let mode = r#"{"type":"mode","mode":"normal"}"#;
+        let answer = transcript_line("assistant", text("Done."), at);
+        let agent = answer.replace("\"isSidechain\":false", "\"isSidechain\":true");
+        let interrupted = |lines: &[&str]| {
+            fs::write(&path, lines.join("\n") + "\n").unwrap();
+            interrupted_since(&path, ms)
+        };
+        assert!(interrupted(&[&answer, &esc, mode]));
+        assert!(interrupted(&[&answer, &tool]));
+        assert!(interrupted(&[&esc, &agent]), "a subagent's entry");
+        assert!(!interrupted(&[&esc, &answer]), "Claude went on");
+        assert!(!interrupted(&[&answer, mode]));
+        // What a tool or a file says is no interruption, nor is a prompt that mentions one.
+        let result =
+            serde_json::json!([{"type":"tool_result","content":"[Request interrupted by user]"}]);
+        assert!(!interrupted(&[&transcript_line("user", result, at)]));
+        let mention = text("Why [Request interrupted by user]?");
+        assert!(!interrupted(&[&transcript_line("user", mention, at)]));
+
+        assert!(interrupted(&[&esc]));
+        assert!(!interrupted_since(&path, ms + 1), "an earlier turn's");
+        fs::write(&path, &esc).unwrap();
+        assert!(!interrupted_since(&path, ms), "still being written");
+        // Far back in a long transcript, whose tail starts inside a line.
+        fs::write(
+            &path,
+            format!("{}\n{answer}\n{esc}\n{mode}\n", "x".repeat(200_000)),
+        )
+        .unwrap();
+        assert!(interrupted_since(&path, ms));
+        assert!(!interrupted_since(&dir.path().join("none"), ms));
+    }
+
+    #[test]
+    fn an_interrupted_claude_turn_ends_without_a_hook() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let cfg = ClaudeConfig::new(
+            sandbox.path().join("claude"),
+            "unused".into(),
+            "vilicus".into(),
+        );
+        let transcript = sandbox.path().join("t.jsonl");
+        let id = Uuid::new_v4();
+        let runtime = Claude::load(cfg.clone());
+        runtime.create_for(
+            AgentProvider::Claude,
+            id,
+            ClaudeRole::Worker,
+            None,
+            None,
+            &ClaudeSpawn {
+                skip_permissions: false,
+                prompt: None,
+                args: String::new(),
+                from: None,
+            },
+        );
+        let at = "2026-12-23T00:01:45.574Z";
+        let esc_at = crate::clock::parse_utc(at).unwrap();
+        let hook = |name: &str, now| {
+            let frame = HookFrame {
+                version: hook::HOOK_VERSION,
+                frame: Uuid::new_v4(),
+                session: id,
+                pid: 0,
+                created: 0,
+                event: serde_json::json!({"hook_event_name":name,"session_id":"s",
+                    "source":"startup","transcript_path":transcript,"prompt":"go"}),
+            };
+            runtime.apply(&frame, now).unwrap();
+        };
+        hook("SessionStart", esc_at - 8_000);
+        hook("UserPromptSubmit", esc_at - 7_000);
+        let esc = serde_json::json!([{"type":"text","text":"[Request interrupted by user]"}]);
+        fs::write(&transcript, transcript_line("user", esc, at) + "\n").unwrap();
+
+        let changed = runtime.tick(esc_at + 100);
+        assert_eq!(runtime.state(id), Some(ClaudeState::Idle));
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].1.effects.contains(&Effect::Changed));
+        let saved = load_all(&cfg.records_dir(AgentProvider::Claude))
+            .pop()
+            .unwrap();
+        assert_eq!(saved.state, ClaudeState::Idle);
+        assert_eq!(saved.turns[0].answered_at, Some(esc_at + 100));
+        assert_eq!(saved.turns[0].reply, None);
+
+        // The next prompt works again, although the transcript still ends with the old Esc.
+        hook("UserPromptSubmit", esc_at + 5_000);
+        lock(&runtime.state)
+            .records
+            .get_mut(&id)
+            .unwrap()
+            .last_transcript_check = None;
+        assert!(runtime.tick(esc_at + 5_100).is_empty());
+        assert_eq!(runtime.state(id), Some(ClaudeState::Working));
     }
 
     #[test]
