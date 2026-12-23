@@ -420,8 +420,15 @@ release build of the app takes ~1 min (ARM64 native).
   - **A turn Claude Code starts itself** (a `<task-notification>`, a scheduled task) leaves the
     composer alone: a message pasted there keeps waiting for its Enter until the session is
     idle again, and a draft left to the user stays held.
-  - **Esc fires no Stop:** the session would stay `working`; Claude's `idle_prompt` Notification
-    recovers it.
+  - **Esc fires no Stop,** nor any other hook (2.1.355 sends no `idle_prompt` after one either).
+    Claude Code only writes `[Request interrupted by user]` (or `… for tool use]`) to its
+    transcript, so `Claude::tick` reads the end of a working or waiting session's transcript
+    once a second and ends the turn when that is the conversation's latest entry.
+  - **A Codex hook can outlive its shell:** Codex runs hooks through PowerShell, which doesn't
+    wait for `vilicus.exe` (GUI subsystem) and is gone about 20 ms later. A hook that can't walk
+    up to Codex any more looks for it below the session's shell (`hook::cli_below`). A dropped
+    `UserPromptSubmit` shows the whole turn as idle. The fake agent is a console program, which
+    PowerShell does wait for: only `tests/hook_shell.rs` covers this.
   - **Pause:** never a second Esc into a session within 2 s of its last one, nor while it
     hasn't left `Working` since (a quick second Esc opens Claude Code's rewind selector, also
     across a quick Pause, Resume and Pause). While paused, a non-user paste keeps its Enter
