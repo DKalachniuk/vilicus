@@ -6,12 +6,15 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use vilicus_protocol::{FILE_CHUNK_SIZE, FileReply, FileRequest, Uuid};
 
-use crate::{Client, MachineConfig, Wake, connection::file_connection};
+use crate::{
+    Client, MachineConfig, Wake,
+    connection::{Conn, file_connection},
+};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Progress {
@@ -101,6 +104,135 @@ impl Client {
             worker,
         }
     }
+}
+
+/// How long a path lookup may take. A copy that comes later would surprise whoever clicked.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A path seen in a session's output, being looked up on the session's machine.
+pub struct PathLookup {
+    answer: oneshot::Receiver<Result<String, String>>,
+    worker: JoinHandle<()>,
+}
+
+impl PathLookup {
+    /// The file's full path on its machine, or why there is none. `None` while it is looked up.
+    pub fn poll(&mut self) -> Option<Result<String, String>> {
+        match self.answer.try_recv() {
+            Ok(answer) => Some(answer),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => Some(Err("The lookup was dropped".into())),
+        }
+    }
+}
+
+impl Drop for PathLookup {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+impl Client {
+    /// Looks up the full path of the file `path` names in `session`'s output. A relative path is
+    /// tried in the session's last recorded folder, then in `launch`, the one it started in.
+    pub fn find_path(
+        &self,
+        machine: usize,
+        session: Uuid,
+        path: String,
+        launch: String,
+        local: bool,
+    ) -> PathLookup {
+        let state = self.lock(machine);
+        let config = state.config.clone();
+        let last = state.last_address.clone();
+        let was_relayed = state.via.is_some();
+        drop(state);
+        let wake = self.wake.clone();
+        let (sender, answer) = oneshot::channel();
+        let worker = self.runtime.as_ref().unwrap().spawn(async move {
+            let find = async {
+                if !local && (config.key.is_none() || config.id.is_none()) {
+                    return Err("Join the machine network to look up files on this machine".into());
+                }
+                let mut conn = file_connection(&config, last.as_deref(), was_relayed).await?;
+                find(&mut conn, session, path, launch).await
+            };
+            let found = tokio::time::timeout(LOOKUP_TIMEOUT, find)
+                .await
+                .unwrap_or_else(|_| Err("The machine took too long to answer".into()));
+            let _ = sender.send(found);
+            wake();
+        });
+        PathLookup { answer, worker }
+    }
+}
+
+async fn find(
+    conn: &mut Conn,
+    session: Uuid,
+    path: String,
+    launch: String,
+) -> Result<String, String> {
+    let mut base = None;
+    let mut missing = None;
+    loop {
+        let action = FileRequest::Resolve {
+            session,
+            path: path.clone(),
+            base: base.clone(),
+        };
+        match conn.file_request(Uuid::new_v4(), action).await? {
+            FileReply::Location {
+                path, error: None, ..
+            } => return Ok(tidy(&path)),
+            FileReply::Location {
+                path,
+                base: used,
+                error: Some(reason),
+                ..
+            } => {
+                // The first folder's answer is the one to tell.
+                let missing = missing.get_or_insert(format!("{}: {reason}", tidy(&path)));
+                let elsewhere = used.is_some_and(|used| used != launch) && !launch.is_empty();
+                if base.is_some() || !elsewhere {
+                    return Err(std::mem::take(missing));
+                }
+                base = Some(launch.clone());
+            }
+            FileReply::Failed { reason } => {
+                return Err(missing.unwrap_or(reason));
+            }
+            _ => return Err("Expected file details".into()),
+        }
+    }
+}
+
+/// `path`, a full path on some machine, without `.` steps and doubled separators. A Windows
+/// path (told by its drive, whatever this computer runs) also gets backslashes throughout and
+/// loses its `..` steps, as Windows itself reads it. Elsewhere `..` stays: past a symbolic link
+/// it leads somewhere else than the text says.
+fn tidy(path: &str) -> String {
+    let windows =
+        matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+    let (root, rest, separator) = if windows {
+        (format!("{}\\", &path[..2]), &path[3..], "\\")
+    } else if let Some(rest) = path.strip_prefix('/') {
+        ("/".to_owned(), rest, "/")
+    } else {
+        return path.to_owned();
+    };
+    let mut steps = Vec::new();
+    for step in rest.split(|c| c == '/' || (windows && c == '\\')) {
+        match step {
+            "" | "." => {}
+            ".." if windows => {
+                steps.pop();
+            }
+            _ => steps.push(step),
+        }
+    }
+    root + &steps.join(separator)
 }
 
 struct Reporter {
@@ -311,4 +443,26 @@ fn publish(mut partial: NamedTempFile, folder: &Path, name: &str) -> io::Result<
         }
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tidy;
+
+    #[test]
+    fn a_found_path_reads_like_one_of_its_own_machine() {
+        for (path, tidied) in [
+            (r"C:\work\app\src/main.rs", r"C:\work\app\src\main.rs"),
+            (r"C:\work\app\./src//main.rs", r"C:\work\app\src\main.rs"),
+            (r"C:\work\app\../lib/a.rs", r"C:\work\lib\a.rs"),
+            (r"d:/../a.rs", r"d:\a.rs"),
+            ("/home/me/app/./src//main.rs", "/home/me/app/src/main.rs"),
+            // Not the same as /home/me/a.rs when app is a symbolic link.
+            ("/home/me/app/../a.rs", "/home/me/app/../a.rs"),
+            // A backslash is an ordinary character in a Linux name.
+            (r"/home/me/odd\name", r"/home/me/odd\name"),
+        ] {
+            assert_eq!(tidy(path), tidied, "{path}");
+        }
+    }
 }

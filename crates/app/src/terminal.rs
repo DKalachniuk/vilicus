@@ -30,7 +30,11 @@ pub struct TermOutput {
     /// "Fit to my window" was pressed.
     pub fit: bool,
     pub copied_selection: bool,
+    /// The file path Ctrl+clicked, as the screen shows it.
     pub open_file: Option<String>,
+    /// The file path Ctrl+Shift+clicked, as the screen shows it, and where: its full path is
+    /// to be copied.
+    pub copy_path: Option<(String, Pos2)>,
     pub timing: PaneTiming,
 }
 
@@ -160,6 +164,7 @@ pub fn show(
         fit: false,
         copied_selection: false,
         open_file: None,
+        copy_path: None,
         timing: PaneTiming::default(),
     };
 
@@ -270,7 +275,7 @@ pub fn show(
                         selected_file(selection.as_ref(), at)
                             .or_else(|| vilicus_term::file_at(screen.vt(), at))
                     })
-                    .map(|l| l.url),
+                    .map(|l| (l.url, *pos, modifiers.shift)),
                 _ => None,
             };
             if let Event::PointerButton {
@@ -336,13 +341,17 @@ pub fn show(
                     ..
                 } if mouse.opened => mouse.opened = false,
                 Event::PointerButton { .. } if file.is_some() => {
-                    let path = file.unwrap();
+                    let (path, at, shift) = file.unwrap();
                     if !last_open
                         .as_ref()
                         .is_some_and(|(p, t)| *p == path && i.time - t <= double_click)
                     {
                         last_open = Some((path.clone(), i.time));
-                        out.open_file = Some(path);
+                        if shift {
+                            out.copy_path = Some((path, at));
+                        } else {
+                            out.open_file = Some(path);
+                        }
                     }
                     mouse.opened = true;
                 }
@@ -615,9 +624,12 @@ pub fn show(
         if file_action.is_ok() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        resp.clone().on_hover_text(match file_action {
-            Ok(hint) | Err(hint) => hint,
-        });
+        let hint = match file_action {
+            Ok(_) if ui.input(|i| i.modifiers.shift) => "Copy the full path".to_owned(),
+            Ok(open) => format!("{open}\nWith Shift: copy the full path"),
+            Err(why) => why.to_owned(),
+        };
+        resp.clone().on_hover_text(hint);
     }
 
     out.timing.hover_us = hover.elapsed().as_micros() as u64;
@@ -1876,6 +1888,44 @@ mod tests {
         });
         frame.textures_delta.clear();
         assert_eq!(paths, ["report 2026.pdf"]);
+    }
+
+    #[test]
+    fn ctrl_shift_click_asks_for_a_files_path_and_reaches_nothing_else() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        screen.process(b"\x1b[?1003h\x1b[?1006hedit crates/app/src/main.rs:12 now");
+        pane_run(&ctx, &mut screen, 1.0, vec![]);
+        let (on, off) = (at(&ctx, 0, 8), at(&ctx, 0, 1));
+        let mut click = |time: f64, p: Pos2, m: Modifiers| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.))),
+                time: Some(time),
+                events: vec![button(p, true, m), button(p, false, m)],
+                ..Default::default()
+            };
+            let (mut copy, mut open, mut input) = (Vec::new(), Vec::new(), Vec::new());
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let out = show(ui, Id::unique("test"), Some(&mut screen), false, Ok("Open"));
+                copy.extend(out.copy_path);
+                open.extend(out.open_file);
+                input.extend(out.input);
+            });
+            frame.textures_delta.clear();
+            (copy, open, input)
+        };
+        let both = Modifiers::CTRL | Modifiers::SHIFT;
+        let path = "crates/app/src/main.rs".to_owned();
+        assert_eq!(
+            click(2., on, both),
+            (vec![(path.clone(), on)], vec![], vec![])
+        );
+        // The second click of a double click asks nothing more.
+        assert_eq!(click(2.1, on, both), (vec![], vec![], vec![]));
+        // Without Shift it still opens; beside a path nothing is copied.
+        assert_eq!(click(4., on, Modifiers::CTRL), (vec![], vec![path], vec![]));
+        let (copy, open, _) = click(6., off, both);
+        assert!(copy.is_empty() && open.is_empty());
     }
 
     #[test]

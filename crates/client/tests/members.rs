@@ -438,6 +438,50 @@ fn terminal_file_local_session_can_correct_the_base_and_open_the_original() {
 }
 
 #[test]
+fn a_path_in_the_output_is_found_in_full_or_said_to_be_missing() {
+    let helper = Helper::start();
+    let c = TestClient::new("This PC", helper.addr, TOKEN);
+    wait_for(&c, 0, connected, TIMEOUT);
+    let launch = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::create_dir(launch.path().join("src")).unwrap();
+    let file = launch.path().join("src").join("main.rs");
+    std::fs::write(&file, []).unwrap();
+    let other = elsewhere.path().join("moved.rs");
+    std::fs::write(&other, []).unwrap();
+    c.client.spawn(0, "", launch.path().to_str(), 80, 24);
+    wait_for(&c, 0, |s| s.spawned.is_some(), TIMEOUT);
+    let session = c.client.lock(0).spawned.unwrap();
+    // `folder` stands for the launch folder: the second place to look.
+    let find = |path: &str, folder: &std::path::Path, local: bool| {
+        let folder = folder.display().to_string();
+        let mut lookup = c.client.find_path(0, session, path.into(), folder, local);
+        let mut answer = None;
+        eventually("an answer", TIMEOUT, || {
+            answer = lookup.poll();
+            answer.is_some()
+        });
+        answer.unwrap()
+    };
+    let full = file.display().to_string();
+    assert_eq!(find("./src/main.rs", launch.path(), true), Ok(full.clone()));
+    assert_eq!(find(&full, launch.path(), true), Ok(full));
+    // Not in the session's folder now, but where it started.
+    let moved = other.display().to_string();
+    assert_eq!(find("moved.rs", elsewhere.path(), true), Ok(moved));
+    // In neither: the session's folder is the one named.
+    let missing = find("src/gone.rs", elsewhere.path(), true).unwrap_err();
+    let gone = launch.path().join("src").join("gone.rs");
+    assert!(
+        missing.starts_with(&gone.display().to_string()),
+        "{missing}"
+    );
+    // Another computer without the network key is never asked.
+    let refused = find("src/main.rs", launch.path(), false).unwrap_err();
+    assert!(refused.contains("network"), "{refused}");
+}
+
+#[test]
 fn terminal_file_direct_cancellation_and_changed_source_discard_partial_files() {
     use vilicus_client::download::{FileTarget, Progress};
     let files = tempfile::tempdir().unwrap();
@@ -537,6 +581,16 @@ fn terminal_file_download_through_a_relay_preserves_bytes_and_task_folder() {
             _ => false,
         });
     }
+    // The path copied is the one on the laptop.
+    let folder = source.path().display().to_string();
+    let path = "brand/test report.zip".to_owned();
+    let mut lookup = c.client.find_path(1, session, path, folder, false);
+    let mut found = None;
+    eventually("the path on the laptop", TIMEOUT, || {
+        found = lookup.poll();
+        found.is_some()
+    });
+    assert_eq!(found, Some(Ok(archive.display().to_string())));
 }
 
 #[test]

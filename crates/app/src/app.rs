@@ -183,6 +183,7 @@ pub struct App {
     performance: Performance,
     settings: crate::settings::Settings,
     downloads: crate::downloads::Downloads,
+    path_copy: crate::path_copy::PathCopy,
     client: Option<Client>,
     config_error: Option<String>,
     selected: Option<(usize, Uuid)>,
@@ -385,6 +386,7 @@ impl App {
             performance: Performance::new(cc.egui_ctx.clone(), computer_name()),
             settings: Default::default(),
             downloads: Default::default(),
+            path_copy: Default::default(),
             client: None,
             config_error: None,
             selected: None,
@@ -474,6 +476,7 @@ impl App {
         }
         self.performance.client_reset();
         self.downloads.client_reset();
+        self.path_copy.client_reset();
         self.feed.client_reset();
         self.restore = self.selection_to_save();
         self.saved_forms = self.forms_to_save();
@@ -1201,6 +1204,7 @@ impl eframe::App for App {
         let mut pane = None;
         self.draw(ui, &mut frame, &mut pane);
         self.downloads.show(ui.ctx(), self.client.as_ref());
+        self.path_copy.show(ui.ctx());
         if self.performance.open {
             let recipient = self.selected.and_then(|(m, id)| {
                 let sel = self.selection((m, id))?;
@@ -1670,6 +1674,14 @@ impl App {
                     local: m == 0,
                 };
                 self.downloads.start(client, m, &sel.machine, target);
+            }
+            if let Some((path, at)) = term.copy_path
+                && let Some(info) = &sel.info
+            {
+                let _timing = ui_action("terminal.copy_path");
+                let lookup = client.find_path(m, id, path, info.cwd.clone(), m == 0);
+                let machine = (m != 0).then(|| sel.machine.clone());
+                self.path_copy.start(lookup, machine, at);
             }
             let mut input = if typing { term.input } else { Vec::new() };
             let mut takes_size = term.takes_size;
