@@ -5,9 +5,20 @@ Settings apply to this computer. You can start Vilicus in the background at logi
 hide project names in the app and notifications, set up [phone access](web-ui.md)
 and [check for updates](#updates). Hiding names leaves terminal output visible.
 
+## Download
+
+Get the archive for Windows x64, Windows ARM64 or Linux x64 (glibc 2.30 or newer) from the
+[latest release](https://github.com/drussilla/vilicus/releases/latest). Extract it to a
+permanent folder you can write to, then run `vilicus.exe` or `./vilicus`. The sections below also
+cover building from source.
+
+`vilicus.exe` isn't code-signed, so Windows may warn about an unknown publisher. To check that a
+download is complete and unchanged, compare its SHA-256 hash with the `SHA256SUMS` file on the
+release page: `Get-FileHash <file>` in PowerShell, or `sha256sum <file>` on Linux.
+
 ## Linux desktop
 
-Build from this checkout with a current Rust toolchain, a C compiler and the system
+To build it yourself, use this checkout with a current Rust toolchain, a C compiler and the system
 Wayland or X11 libraries. Run the resulting native executable to open the desktop window.
 
 ```sh

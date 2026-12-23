@@ -6,3 +6,5 @@ dist/
 .benchmarks/
 # README screenshots (docs/screenshots.md) are tracked.
 !assets/screenshots/*.png
+# The card for links to the repository.
+!assets/social-preview.png

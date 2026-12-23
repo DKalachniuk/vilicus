@@ -9,7 +9,13 @@ Windows or Linux desktop, close the window, and pick up the same session from an
 or your phone over a LAN or VPN. An agent running inside Vilicus can start other agents,
 follow their work and flag decisions that need you.
 
+**[Download for Windows or Linux](https://github.com/drussilla/vilicus/releases/latest)** · [Get started](#get-started) · [Ask a question](https://github.com/drussilla/vilicus/discussions)
+
 ![Illustration of a desktop terminal, laptop and phone connected across a shared workspace](assets/vilicus-banner.jpg)
+
+![Demo: four agents in two projects. One turns amber with a question, it is answered from a paired phone, and the agent finishes](assets/screenshots/demo.gif)
+
+*An agent needs an answer, and gets it from a paired phone. The app is real; the agents are [scripted for the recording](docs/screenshots.md#remaking-the-demo-gif).*
 
 | 2 agent integrations | 3 release targets | 9 Rust crates |
 | --- | --- | --- |
@@ -33,9 +39,13 @@ Both tools run Claude Code and Codex and support remote sessions. The difference
 
 ## Get started
 
-1. Follow the [Windows or Linux build instructions](CONTRIBUTING.md#getting-the-code-building), then run `cargo run --locked -p vilicus` from the repository root.
+1. Download the [latest release](https://github.com/drussilla/vilicus/releases/latest) for Windows x64, Windows ARM64 or Linux x64. Extract it to a folder you can write to, where it can stay, and run `vilicus.exe` (Windows) or `./vilicus` (Linux). To run agents, also install [Claude Code](https://code.claude.com/docs) or [Codex CLI](https://developers.openai.com/codex/cli/) on that computer.
 2. Choose **+ Project** to set a working folder, then the project's **+** to start a Claude, Codex or shell session. Select its row to open the live terminal.
 3. To see the same sessions elsewhere, [join another computer](docs/network.md#add-a-machine) or [pair your phone](docs/web-ui.md).
+
+Windows may warn about an unknown publisher, because `vilicus.exe` isn't code-signed. You can [check the download](docs/installation.md#download) against the release's checksums first.
+
+Prefer to build it yourself? Follow the [build instructions](CONTRIBUTING.md#getting-the-code-building).
 
 **Before starting an agent**, review [agent permissions](docs/agents.md) and the [trust model](docs/security-model.md).
 The first root controller starts with **Skip permissions** enabled. New tasks also default to this setting.
@@ -53,7 +63,8 @@ It lets agents run commands without approval and disables the Codex sandbox. Use
 
 ## Contributing
 
-Issues and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Report security
+Issues and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). For questions and
+ideas, use [Discussions](https://github.com/drussilla/vilicus/discussions). Report security
 problems privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
