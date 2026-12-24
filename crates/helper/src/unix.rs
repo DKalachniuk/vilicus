@@ -1,12 +1,8 @@
 //! Per-user Unix paths and process information shared by the helper's Linux and macOS backends.
 
 use std::{
-    ffi::OsStr,
     fs, io,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -185,7 +181,6 @@ mod platform {
     }
 
     pub fn process_exe(pid: u32) -> Option<PathBuf> {
-        let _ = OsStr::from_bytes;
         fs::read_link(format!("/proc/{pid}/exe")).ok()
     }
 
@@ -231,7 +226,11 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
-    use std::mem::{MaybeUninit, size_of};
+    use std::{
+        ffi::OsStr,
+        mem::{MaybeUninit, size_of},
+        os::unix::ffi::OsStrExt,
+    };
 
     const PROC_ALL_PIDS: u32 = 1;
     const PROC_PPID_ONLY: u32 = 6;
@@ -317,7 +316,7 @@ mod platform {
             0
         } else {
             // SAFETY: `getsid` takes a pid_t and has no memory hazards.
-            u32::try_from(unsafe { libc::getsid(raw_pid) }).ok()?
+            u32::try_from(unsafe { libc::getsid(raw_pid) }).unwrap_or(0)
         };
         let started = info
             .pbi_start_tvsec

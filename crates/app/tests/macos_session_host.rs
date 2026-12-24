@@ -85,9 +85,23 @@ fn interactive_zsh_survives_helper_restart_supports_resize_and_ctrl_c() {
     fs::create_dir(&zsh_home).unwrap();
     fs::write(zsh_home.join(".zshenv"), "PROMPT='ZPROMPT> '\n").unwrap();
     fs::write(zsh_home.join(".zshrc"), "PROMPT='ZPROMPT> '\n").unwrap();
+    let wrapper = dir.path().join("zsh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport ZDOTDIR='{}'\nexec /bin/zsh \"$@\"\n",
+            zsh_home.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
 
     let config = || HubConfig {
-        shell: "/bin/zsh".into(),
+        shell: wrapper.to_str().unwrap().into(),
         hosts: HostsConfig {
             pipe: dir
                 .path()
@@ -101,8 +115,6 @@ fn interactive_zsh_survives_helper_restart_supports_resize_and_ctrl_c() {
         ..HubConfig::default()
     };
 
-    // SAFETY: only this test in this binary changes the environment, before any thread uses it.
-    unsafe { std::env::set_var("ZDOTDIR", &zsh_home) };
     let mut first = RunningHub(Some(Hub::new(config())));
     let session = first
         .0
