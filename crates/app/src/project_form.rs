@@ -31,6 +31,8 @@ const MAX_NAME: usize = 40;
 pub const OLD_HELPER: &str = "Update the helper to use projects here";
 /// Why a machine can't take project changes: not connected.
 const OFFLINE: &str = "offline";
+/// Why Save sent nothing: no machine that can take the project has a folder.
+const NO_FOLDER: &str = "Fill in a folder on a connected machine";
 const FORM_WIDTH: f32 = 420.0;
 /// Lines kept in a machine's error line when failures pile up.
 const MAX_ERROR_LINES: usize = 4;
@@ -45,6 +47,16 @@ pub fn check_name<'a>(what: &str, name: &'a str) -> Result<&'a str, String> {
         n if n > MAX_NAME => Err(format!("A {what} name has at most {MAX_NAME} characters")),
         _ => Ok(name),
     }
+}
+
+/// The last part of `folder`, a path on any machine (`\` and `/` both separate), as a project
+/// name: at most 40 characters. Empty for a file system root like `/`.
+fn folder_name(folder: &str) -> String {
+    let separators = ['/', '\\'];
+    let path = folder.trim().trim_end_matches(separators);
+    let last = path.rsplit(separators).next().unwrap_or_default().trim();
+    let name: String = last.chars().take(MAX_NAME).collect();
+    name.trim_end().to_owned()
 }
 
 /// Why project changes can't go to this machine (`None`: they can): it is not connected, or
@@ -189,6 +201,33 @@ impl ProjectForm {
         form
     }
 
+    /// The name Save uses: the one typed, or for a new project without one, the name of the
+    /// first folder filled in. An existing project's cleared name stays empty: it isn't renamed
+    /// unasked.
+    fn save_name(&self) -> String {
+        let typed = self.name.trim();
+        if !typed.is_empty() || self.editing.is_some() {
+            return typed.to_owned();
+        }
+        let mut folders = self.folders.iter().map(|f| f.trim());
+        folders
+            .find(|f| !f.is_empty())
+            .map(folder_name)
+            .unwrap_or_default()
+    }
+
+    /// The name field's hint: with the name an empty field gives a new project, unless names
+    /// are `hidden`.
+    fn name_hint(&self, hidden: bool) -> String {
+        if self.editing.is_some() {
+            return "Project name".into();
+        }
+        match self.save_name() {
+            name if !hidden && !name.is_empty() => format!("Project name (default: {name})"),
+            _ => "Project name (default: the folder's name)".into(),
+        }
+    }
+
     /// Adds the Controller section to an Edit form: the controller as the machines have it,
     /// when some connected machine with `controllers` has the project. A new project has none
     /// (it can't take a controller before it exists).
@@ -254,7 +293,7 @@ impl ProjectForm {
             | Outcome::MachineLogs(_)
             | Outcome::AutomationContext(_) => {
                 if self.folders.get(m).is_some_and(|f| !f.trim().is_empty()) {
-                    self.stored.insert(m, self.name.trim().to_owned());
+                    self.stored.insert(m, self.save_name());
                 } else {
                     self.stored.remove(&m);
                 }
@@ -280,8 +319,9 @@ pub enum ProjectOp {
 
 /// What Save sends. `had`: the machines that defined the project before (`ProjectForm::had`).
 ///
-/// - The name must have 1–40 characters, and an enabled machine (connected, with a helper
-///   that knows projects) a folder; else nothing is sent.
+/// - The name must have 1–40 characters (a new project's may be empty: `save_name`), and an
+///   enabled machine (connected, with a helper that knows projects) a folder; else nothing is
+///   sent.
 /// - Nothing is sent either when an enabled machine no longer lists the project under the
 ///   name the form knows (`stored`): another Vilicus renamed or removed it meanwhile.
 /// - An enabled machine with a folder gets `Set`, renaming from the name it stores the
@@ -294,7 +334,13 @@ pub fn save_ops(
     machines: &[MachineView],
     had: &[usize],
 ) -> Result<Vec<ProjectOp>, String> {
-    let name = check_name("project", &form.name)?;
+    let name = form.save_name();
+    // A new project with neither a name nor a folder to take one from needs only the folder.
+    if name.is_empty() && form.editing.is_none() && form.folders.iter().all(|f| f.trim().is_empty())
+    {
+        return Err(NO_FOLDER.into());
+    }
+    let name = check_name("project", &name)?;
     // Another Vilicus may have renamed or removed it there since the form opened. Renaming
     // from a name the machine no longer has would create a second project, so nothing is sent;
     // a form opened again starts from the machines' current names.
@@ -339,7 +385,7 @@ pub fn save_ops(
         }
     }
     if !ops.iter().any(|op| matches!(op, ProjectOp::Set { .. })) {
-        return Err("Fill in a folder on a connected machine".into());
+        return Err(NO_FOLDER.into());
     }
     Ok(ops)
 }
@@ -507,7 +553,7 @@ impl Dialogs {
     pub fn close_form(&mut self) {
         self.finish_browsing(None);
         if let Some(form) = self.form.take() {
-            let what = format!("Couldn't save project {}", form.name.trim());
+            let what = format!("Couldn't save project {}", form.save_name());
             for (machine, request) in form.pending {
                 self.track(machine, request, what.clone());
             }
@@ -728,11 +774,12 @@ pub fn show_form(
         let mut submit = false;
         if !scheduler {
             ui.add_enabled_ui(!waiting, |ui| {
+                let hint = form.name_hint(crate::privacy::hidden(ctx));
                 let r = ui.add(
                     TextEdit::singleline(&mut form.name)
                         .password(crate::privacy::hidden(ctx))
                         .id(Id::unique("project form: name"))
-                        .hint_text("Project name")
+                        .hint_text(hint)
                         .desired_width(f32::INFINITY),
                 );
                 if std::mem::take(&mut form.focus) {
@@ -1473,31 +1520,131 @@ mod tests {
         let machines = [machine("a", true, true)];
         let mut form = ProjectForm::new(&[], 1);
         form.folders[0] = r"C:\A".into();
-        for (name, error) in [
-            ("", "Name the project"),
-            ("   ", "Name the project"),
-            (&*"x".repeat(41), "A project name has at most 40 characters"),
-        ] {
-            form.name = name.into();
-            assert_eq!(
-                save_ops(&form, &machines, &[]),
-                Err(error.into()),
-                "{name:?}"
-            );
-        }
+        form.name = "x".repeat(41);
+        assert_eq!(
+            save_ops(&form, &machines, &[]),
+            Err("A project name has at most 40 characters".into())
+        );
         // Characters, not bytes, counted after trimming.
         form.name = format!("  {}  ", "é".repeat(40));
         let ops = save_ops(&form, &machines, &[]).unwrap();
         assert!(
             matches!(&ops[0], ProjectOp::Set { project, .. } if project.name == "é".repeat(40))
         );
-        // The name is checked before the folders.
+        // Neither a name nor a folder to take it from.
         form.name.clear();
         form.folders[0].clear();
         assert_eq!(
             save_ops(&form, &machines, &[]),
+            Err("Fill in a folder on a connected machine".into())
+        );
+        // A folder without a name of its own.
+        form.folders[0] = "/".into();
+        assert_eq!(
+            save_ops(&form, &machines, &[]),
             Err("Name the project".into())
         );
+    }
+
+    #[test]
+    fn a_new_project_without_a_name_takes_its_folders() {
+        let machines = [machine("a", true, true), machine("b", true, true)];
+        let long = format!(r"C:\{}", "é".repeat(50));
+        for (folder, name) in [
+            (r"C:\Work\Acme", "Acme"),
+            (r" C:\Work\Acme Corp\ ", "Acme Corp"),
+            ("/home/me/acme/", "acme"),
+            (r"\\server\share", "share"),
+            (long.as_str(), &*"é".repeat(40)),
+        ] {
+            let mut form = ProjectForm::new(&[], 2);
+            form.name = "  ".into();
+            form.folders[1] = folder.into();
+            assert_eq!(
+                save_ops(&form, &machines, &[]),
+                Ok(vec![set(1, name, folder.trim(), None)]),
+                "{folder:?}"
+            );
+        }
+        // Folders with different names: one project, called after the first.
+        let mut form = ProjectForm::new(&[], 2);
+        form.folders = vec![r"C:\Acme".into(), "/srv/acme-web".into()];
+        assert_eq!(
+            save_ops(&form, &machines, &[]),
+            Ok(vec![
+                set(0, "Acme", r"C:\Acme", None),
+                set(1, "Acme", "/srv/acme-web", None),
+            ])
+        );
+        // A typed name wins.
+        form.name = "Shop".into();
+        assert_eq!(
+            save_ops(&form, &machines, &[]),
+            Ok(vec![
+                set(0, "Shop", r"C:\Acme", None),
+                set(1, "Shop", "/srv/acme-web", None),
+            ])
+        );
+    }
+
+    #[test]
+    fn clearing_the_name_of_an_existing_project_never_renames_it() {
+        let machines = [listing(machine("a", true, true), &["Shop"])];
+        let mut form = ProjectForm::edit(&node("Shop", vec![(0, pinfo("Shop", r"C:\Acme"))]), 1);
+        form.name.clear();
+        assert_eq!(
+            save_ops(&form, &machines, &form.had()),
+            Err("Name the project".into())
+        );
+    }
+
+    #[test]
+    fn a_save_without_a_name_can_be_repeated_after_a_partial_failure() {
+        let mut form = ProjectForm::new(&[], 2);
+        form.folders = vec![r"C:\Acme".into(), r"D:\Acme".into()];
+        form.pending = vec![(0, 1), (1, 2)];
+        let mut d = Dialogs {
+            form: Some(form),
+            ..Dialogs::default()
+        };
+        let mut error = None;
+        let mut outcomes = HashMap::from([(1, Outcome::Done), (2, Outcome::Failed("no".into()))]);
+        d.take_answers(0, &mut outcomes, &mut error);
+        d.take_answers(1, &mut outcomes, &mut error);
+        let form = d.form.as_ref().unwrap();
+        assert_eq!(form.stored, HashMap::from([(0, "Acme".to_owned())]));
+        let machines = [
+            listing(machine("a", true, true), &["Acme"]),
+            machine("b", true, true),
+        ];
+        assert_eq!(
+            save_ops(form, &machines, &form.had()),
+            Ok(vec![
+                set(0, "Acme", r"C:\Acme", Some("Acme")),
+                set(1, "Acme", r"D:\Acme", None),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_name_field_shows_the_default_but_not_while_names_are_hidden() {
+        let ctx = egui::Context::default();
+        let machines = [machine("a", true, true)];
+        let mut form = ProjectForm::new(&[], 1);
+        let draw = |form: &mut ProjectForm| {
+            frames(&ctx, vec![vec![], vec![]], |ctx| {
+                show_form(ctx, form, &machines);
+            })
+        };
+        let general = "Project name (default: the folder's name)";
+        assert!(find_text(&draw(&mut form), general).is_some());
+        form.folders[0] = r"C:\Work\Acme".into();
+        let shown = "Project name (default: Acme)";
+        assert!(find_text(&draw(&mut form), shown).is_some());
+        crate::privacy::sync(&ctx, true, std::iter::empty());
+        let shapes = draw(&mut form);
+        assert!(find_text(&shapes, shown).is_none());
+        assert!(find_text(&shapes, general).is_some());
     }
 
     #[test]
@@ -2139,13 +2286,16 @@ mod tests {
             assert!(find_text(&shapes, text).is_some(), "{text} is drawn");
         }
 
-        // Save without a name: the form says why and asks nothing.
+        // Save without a folder: the form says why and asks nothing.
         let save = find_text(&shapes, "Save").unwrap();
         frames(&ctx, click_at(save.center()), |ctx| {
             replies.extend(show_form(ctx, &mut form, &machines));
         });
         assert!(replies.is_empty());
-        assert_eq!(form.error.as_deref(), Some("Name the project"));
+        assert_eq!(
+            form.error.as_deref(),
+            Some("Fill in a folder on a connected machine")
+        );
 
         form.name = "Acme".into();
         form.folders[0] = r"C:\Work\Acme".into();
