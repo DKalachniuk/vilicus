@@ -50,6 +50,11 @@ session that is still at its first screen after 60 seconds is **stuck at start**
 Code's folder-trust question, which `--dangerously-skip-permissions` does not skip. Open the
 session and answer it.
 
+After you type in a Claude terminal, Vilicus waits 60 seconds before pasting a queued message.
+An orderly helper restart keeps the remaining delay. Text left in the composer after the
+delay can be submitted together with the queued message. If you type between the paste and
+Enter, Vilicus leaves submission to you.
+
 If a queued Claude prompt times out, open the worker terminal and review the draft. You can
 edit or replace it before submitting. Vilicus holds subsequent pastes until Claude reports
 a submit. An exact match credits the original sender even after a helper restart. A changed
