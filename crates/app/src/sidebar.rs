@@ -408,9 +408,20 @@ pub fn default_machine(task: &TaskNode) -> usize {
         .map_or(0, |s| s.machine)
 }
 
-/// The task name is 1–40 characters after trimming, and the machine one of `choices`.
+/// What a task started without a name is called.
+const DEFAULT_TASK: &str = ".";
+
+/// The task name Start uses: the one typed, trimmed, else [`DEFAULT_TASK`].
+fn task_name(form: &TaskForm) -> &str {
+    match form.task.trim() {
+        "" => DEFAULT_TASK,
+        name => name,
+    }
+}
+
+/// The task name (`task_name`) has at most 40 characters, and the machine is one of `choices`.
 pub fn check_task_form(form: &TaskForm, choices: &[usize]) -> Result<(), String> {
-    project_form::check_name("task", &form.task)?;
+    project_form::check_name("task", task_name(form))?;
     if choices.is_empty() {
         return Err(format!("This project is {NOT_SET_UP}"));
     }
@@ -2059,7 +2070,7 @@ fn task_form(
                         let r = privacy::edit(ui, &mut form.task, |value| {
                             TextEdit::singleline(value)
                                 .id(Id::unique("task form: name"))
-                                .hint_text("Task name")
+                                .hint_text(format!("Task name (default: {DEFAULT_TASK})"))
                                 .desired_width(f32::INFINITY)
                         });
                         submit |= entered(ui, &r);
@@ -2170,7 +2181,7 @@ fn task_form(
                 *action = Some(SidebarAction::StartTask {
                     machine: form.machine,
                     project,
-                    task: form.task.trim().to_owned(),
+                    task: task_name(form).to_owned(),
                     launch,
                     form: id,
                 });
@@ -2930,8 +2941,9 @@ mod tests {
         assert_eq!(check_task_form(&form(&"é".repeat(40), 0), &[0]), Ok(()));
         assert_eq!(check_task_form(&form(" Login bug  ", 0), &[0]), Ok(()));
 
-        assert!(check_task_form(&form("", 0), &[0]).is_err());
-        assert!(check_task_form(&form("   ", 0), &[0]).is_err());
+        // No name: the default one.
+        assert_eq!(check_task_form(&form("", 0), &[0]), Ok(()));
+        assert_eq!(check_task_form(&form("   ", 0), &[0]), Ok(()));
         assert!(check_task_form(&form(&"x".repeat(41), 0), &[0]).is_err());
         assert!(check_task_form(&form("ok", 2), &[0, 1]).is_err());
         assert!(check_task_form(&form("ok", 0), &[]).is_err());
@@ -3405,14 +3417,21 @@ mod tests {
         assert_eq!(state.task_form.open, Some(FormId::NewTask("acme".into())));
         assert_eq!(state.task_form.machine, 0);
 
-        // Start without a name: the form says why and asks nothing.
+        // Start without a name: the task is called ".".
         let start = find_text(&shapes, "Start").expect("Start is drawn");
         let (actions, _) =
             frames_with(&ctx, &tree, &machines, &mut state, click_at(start.center()));
-        assert!(actions.is_empty());
-        assert_eq!(state.task_form.error.as_deref(), Some("Name the task"));
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [SidebarAction::StartTask { machine: 0, project, task, .. }]
+                    if project == "Acme" && task == "."
+            ),
+            "{actions:?}"
+        );
+        assert_eq!(state.task_form.error, None);
 
-        let name = find_text(&shapes, "Task name").expect("the name field's hint");
+        let name = find_text(&shapes, "Task name (default: .)").expect("the name field's hint");
         let mut typing = click_at(name.center());
         typing.push(vec![egui::Event::Text("Login bug".into())]);
         typing.push(vec![]);
@@ -3477,7 +3496,7 @@ mod tests {
         let (_, shapes) = frames_with(ctx, tree, machines, state, vec![vec![]]);
         let plus = find_text(&shapes, "+").expect("+ is drawn");
         let (_, shapes) = frames_with(ctx, tree, machines, state, click_at(plus.center()));
-        let name = find_text(&shapes, "Task name").expect("the name field's hint");
+        let name = find_text(&shapes, "Task name (default: .)").expect("the name field's hint");
         let mut typing = click_at(name.center());
         typing.push(vec![egui::Event::Text("Login bug".into())]);
         typing.push(vec![]);
