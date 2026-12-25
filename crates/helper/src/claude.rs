@@ -527,7 +527,10 @@ pub(crate) struct Record {
     /// Frame ids already applied, newest last.
     #[serde(default)]
     pub applied: Vec<Uuid>,
-    /// When a window last typed into the session; memory only.
+    /// Last window input in Unix milliseconds, saved at handover for a live Claude hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_input_at: Option<u64>,
+    /// Use the monotonic clock while the helper runs.
     #[serde(skip)]
     pub window_input: Option<Instant>,
     /// Throttle rollout reads when Codex has an idle composer and an outstanding turn.
@@ -576,6 +579,7 @@ impl Record {
             delivering: None,
             unconfirmed_draft: false,
             applied: Vec::new(),
+            window_input_at: None,
             window_input: None,
             last_rollout_check: None,
             last_transcript_check: None,
@@ -1656,6 +1660,14 @@ impl Claude {
                     crate::diagnostics::remove(&cfg.diagnostics_dir(), record.id);
                     continue;
                 }
+                if provider == AgentProvider::Claude
+                    && let Some(at) = record.window_input_at.take()
+                {
+                    let age = Duration::from_millis(now.saturating_sub(at));
+                    if age < cfg.hold_after_input {
+                        record.window_input = Instant::now().checked_sub(age);
+                    }
+                }
                 let stale_stuck = record.stuck && record.state != ClaudeState::Starting;
                 if stale_stuck {
                     record.stuck = false;
@@ -1727,7 +1739,22 @@ impl Claude {
         // Not under the state lock: the thread may be waiting for it.
         let worker = lock(&self.worker).take();
         drop(worker);
-        lock(&self.state).stopped = true;
+        let mut state = lock(&self.state);
+        if state.stopped {
+            return;
+        }
+        state.stopped = true;
+        // The host and its draft survive a handover. Save the last input time here
+        // so typing doesn't rewrite the whole conversation on every keystroke.
+        for record in state.records.values_mut() {
+            if record.provider == AgentProvider::Claude
+                && let Some(input) = record.window_input
+                && input.elapsed() < self.cfg.hold_after_input
+            {
+                record.window_input_at = Some(now_ms().saturating_sub(millis(input.elapsed())));
+                persist(&self.cfg.records_dir(record.provider), record);
+            }
+        }
     }
 
     /// Test hook: the records take nothing more, while the hook pipe is still served (as when
@@ -4245,6 +4272,7 @@ mod tests {
         let body = clean_prompt(&message);
         let other = clean_prompt(&queued(2, "Acme"));
         for submitted in [
+            format!("\\{}", wrapped("5b82", &body)),
             format!("typed {}", wrapped("5b82", &body)),
             format!("{}typed", wrapped("5b82", &body)),
             format!("{}{}", wrapped("5b82", &body), wrapped("5b83", &other)),
@@ -5393,6 +5421,44 @@ mod tests {
         assert_eq!(write, None);
         let failed = Effect::Failed(queued(1, "Acme"), FailReason::UnconfirmedDraft);
         assert!(fx.contains(&failed), "{fx:?}");
+    }
+
+    #[test]
+    fn a_helper_restart_keeps_the_hold_after_window_input_before_a_paste() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ClaudeConfig {
+            dir: dir.path().into(),
+            ..typing()
+        };
+        let mut r = idle();
+        let message = queued(1, "Acme");
+        r.queue.push(message.clone());
+        save(&cfg.records_dir(r.provider), &r).unwrap();
+        let runtime = Claude::load(cfg.clone());
+        let tick = |c: &Claude| c.deliver(now_ms(), false, LATER, &HashMap::new(), |_, _| true);
+        // The window leaves text in the composer. The session host survives the handover.
+        runtime.window_typed(r.id);
+        assert!(tick(&runtime).is_empty());
+        runtime.stop();
+        let restored = Claude::load(cfg.clone());
+        assert!(tick(&restored).is_empty());
+        {
+            let state = lock(&restored.state);
+            let held = &state.records[&r.id];
+            assert_eq!(held.queue.as_slice(), std::slice::from_ref(&message));
+            assert!(held.delivering.is_none());
+        }
+        // Time while the helper is down counts toward the hold.
+        restored.stop();
+        let folder = cfg.records_dir(r.provider);
+        let mut saved = load_all(&folder).pop().unwrap();
+        saved.window_input_at = Some(now_ms() - millis(cfg.hold_after_input));
+        save(&folder, &saved).unwrap();
+        let resumed = Claude::load(cfg);
+        assert_eq!(
+            tick(&resumed)[0].write,
+            Some((message.id, Write::Paste(paste(&message))))
+        );
     }
 
     #[test]
