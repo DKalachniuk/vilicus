@@ -57,15 +57,17 @@ The sidebar shows every machine's sessions as one tree: project → task → ses
 has a colour and, per machine, a folder.
 
 - **+ Project** (below the tree) sets one up: a name, a colour from the palette of 8 swatches,
-  **Load direnv**, and a folder per machine (a full path, like `C:\Work\Acme`). Leave a
+  **Load direnv**, and a folder per machine (a full path, like `C:\Work\Acme`). The name is
+  optional: without one, a new project is called after its folder (`Acme`), or after the first
+  one filled in when several machines have one. Leave a
   machine's folder empty if the project isn't there. If a folder doesn't exist on its machine
   yet, Save says so under that field (`… doesn't exist on Laptop: it will be created`) and turns
   into **Create folder and save**, which creates it there, with any missing parent folders.
   Change the field and the offer goes away. A machine with an older Vilicus answers `Folder
   not found` instead. A project's **⋯** menu has Edit (the same form) and Remove (its sessions
   keep running).
-- **+** on a project's header starts a session for a new task: name it, choose the machine and the
-  command (default `claude`). **+ Session** on a task row starts another session for that task,
+- **+** on a project's header starts a session for a new task: name it (or leave the name empty
+  and the task is called `.`), choose the machine and the command (default `claude`). **+ Session** on a task row starts another session for that task,
   by default on the machine of the task's latest session. Both offer only the machines that
   have a folder for the project and are online with a helper that supports projects; the form
   shows a choice when there is more than one. Right-click a project session for **Rename
