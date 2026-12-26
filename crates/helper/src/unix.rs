@@ -189,13 +189,19 @@ mod platform {
     }
 
     pub fn child_pids(parent: u32) -> Option<Vec<u32>> {
-        let tasks = fs::read_to_string(format!("/proc/{parent}/task/{parent}/children")).ok()?;
-        Some(
-            tasks
-                .split_whitespace()
-                .filter_map(|pid| pid.parse().ok())
-                .collect(),
-        )
+        // Linux lists children per thread. An agent launcher can spawn from a worker
+        // thread, and the hook needs the children of the whole process.
+        let mut children = Vec::new();
+        for task in fs::read_dir(format!("/proc/{parent}/task")).ok()? {
+            let path = task.ok()?.path().join("children");
+            let list = fs::read_to_string(path).ok()?;
+            for pid in list.split_whitespace() {
+                children.push(pid.parse().ok()?);
+            }
+        }
+        children.sort_unstable();
+        children.dedup();
+        Some(children)
     }
 
     /// Kills process `pid`, started at `started`, if it is still that one, in `session`.
@@ -415,22 +421,33 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let expected_cwd = fs::canonicalize(tmp.path()).unwrap();
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .current_dir(&expected_cwd)
-            .spawn()
-            .unwrap();
-        let cpid = child.id();
-        let cinfo = process(cpid).expect("child process info");
+        // Keep the spawning thread alive while inspecting its child, even if the
+        // test harness runs the test itself on the process's main thread.
+        let (cpid, cinfo, children, cwd) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let mut child = std::process::Command::new("/bin/sleep")
+                        .arg("30")
+                        .current_dir(&expected_cwd)
+                        .spawn()
+                        .unwrap();
+                    let pid = child.id();
+                    let observed = (pid, process(pid), child_pids(own), process_cwd(pid));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    observed
+                })
+                .join()
+                .unwrap()
+        });
+        let cinfo = cinfo.expect("child process info");
         assert_eq!(cinfo.parent, own);
         assert!(cinfo.started >= info.started);
-        assert!(child_pids(own).unwrap().contains(&cpid));
-        let cwd = process_cwd(cpid).expect("child cwd");
+        assert!(children.unwrap().contains(&cpid));
+        let cwd = cwd.expect("child cwd");
         assert_eq!(
             fs::canonicalize(&cwd).unwrap_or_else(|e| panic!("{cwd:?}: {e}")),
             expected_cwd
         );
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }
